@@ -17,7 +17,7 @@ build-ffi:
     cd core-zig && zig build-lib src/bridge.zig -dynamic -lc -O ReleaseFast
 
 # Build C FFI integration test binary
-build-ffi-tests:
+build-ffi-tests: build-zig
     # -I../generated/abi: bridge.h is generated to generated/abi/ at the repo
     # root, not into core-zig. See the note in .github/workflows/test-suite.yml.
     cd core-zig && gcc -I../generated/abi -o test-ffi-integration test-ffi-integration.c -L zig-out/lib -llith_bridge
@@ -48,8 +48,8 @@ test-forth:
     @echo "=== Forth Block Tests ==="
     cd core-forth/test && gforth test-blocks.fs -e bye
 
-# Run C FFI integration tests (requires build-zig first)
-test-ffi: build-zig
+# Run C FFI integration tests
+test-ffi: build-ffi-tests
     @echo "=== C FFI Integration Tests ==="
     cd core-zig && LD_LIBRARY_PATH=zig-out/lib ./test-ffi-integration
 
