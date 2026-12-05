@@ -12,7 +12,6 @@ just = "latest"
 # Package managers
 pnpm = "latest"
 cargo = "latest"
-go-task = "latest"
 
 # Formatting & Linting
 shfmt = "latest"
@@ -32,10 +31,6 @@ gnu-grep = "latest"
 
 [env]
 # Common environment variables
-
-# Task runner alias
-[alias]
-task = "go-task"
 
 [tasks.setup]
 description = "Install pinned JS dev tools (Prettier) from bun.lock"
