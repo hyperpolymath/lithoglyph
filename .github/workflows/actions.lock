@@ -14,6 +14,7 @@ workflows:
         - 'github/codeql-action@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
     '.github/workflows/container-build.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/copilot-setup-steps.yml': []
     '.github/workflows/dependabot-automerge.yml':
         - 'dependabot/fetch-metadata@v3.1.0'
     '.github/workflows/dogfood-gate.yml':
