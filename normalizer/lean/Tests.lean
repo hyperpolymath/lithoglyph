@@ -123,17 +123,30 @@ def testDenormProof := encodeDenormalizationProof
 #eval testDenormProof.proofType == "denormalization"  -- true
 #eval testDenormProof.data.size > 0                   -- true
 
-/-! # Proof Verification Tests -/
+/-! # Proof Verification Tests (fail-closed)
 
--- Test: Valid proof passes verification
-#eval (verifyProofPure testFDProof).valid         -- true
-#eval (verifyProofPure testNormProof).valid        -- true
-#eval (verifyProofPure testDenormProof).valid      -- true
+`verifyProofPure` has no real checker, so it must reject everything.
+These use `#guard`, which fails the build if the condition is false
+(a bare `#eval` only prints). -/
+
+-- Test: well-formed encoded proofs are NOT accepted (nothing checks them)
+#guard !(verifyProofPure testFDProof).valid
+#guard !(verifyProofPure testNormProof).valid
+#guard !(verifyProofPure testDenormProof).valid
+#guard (verifyProofPure testFDProof).status == .errNotImplemented
+
+-- Test: a one-byte "proof" is rejected, and the result says it was not checked
+def oneByteProof : Proof := { proofType := "fd-holds", data := ByteArray.mk #[0x00] }
+#guard oneByteProof.data.size == 1
+#guard !(verifyProofPure oneByteProof).valid
+#guard (verifyProofPure oneByteProof).status == .errNotImplemented
+#guard (verifyProofPure oneByteProof).error == some (notCheckedMessage "fd-holds")
 
 -- Test: Empty proof fails verification
 def emptyProof : Proof := { proofType := "fd-holds", data := ByteArray.empty }
-#eval (verifyProofPure emptyProof).valid           -- false
-#eval (verifyProofPure emptyProof).error.isSome    -- true
+#guard !(verifyProofPure emptyProof).valid
+#guard (verifyProofPure emptyProof).error.isSome
+#guard (verifyProofPure emptyProof).status == .errInvalidArgument
 
 /-! # Narrative Generation Tests -/
 
@@ -218,7 +231,14 @@ def testBCNFClean := decomposeToBCNF bcnfSchema [bcnfFD]
 
 /-! # Test runner entry point -/
 
-def main : IO Unit := do
-  IO.println "All Lean compile-time tests passed (52 #eval assertions)."
-  IO.println "Schema, FunDep, normal forms, closure, 3NF synthesis,"
-  IO.println "BCNF decomposition, CBOR encoder, proofs, narratives, migration: OK"
+def main : IO UInt32 := do
+  -- Runtime re-check of the fail-closed property, so the executable itself
+  -- exits non-zero if `verifyProofPure` ever accepts an unchecked proof.
+  let unchecked := [testFDProof, testNormProof, testDenormProof, oneByteProof, emptyProof]
+  if unchecked.any (fun p => (verifyProofPure p).valid) then
+    IO.eprintln "FAIL: verifyProofPure accepted a proof it cannot check"
+    return 1
+  IO.println "Fail-closed check passed: verifyProofPure rejected all 5 sample proofs"
+  IO.println "(including the one-byte proof). The #guard lines in this file are"
+  IO.println "build-time assertions; the remaining #eval lines only print values."
+  return 0

@@ -31,11 +31,19 @@ Key types:
 
 `lean/FunDep.lean`::
 Dependent types for FDs and normal form predicates.
-Enables proof-carrying normalization with verified equivalence.
+
+NOTE: The normaliser is *not verified*. `FunDep.lean` holds definitions plus a
+small set of regression theorems about those definitions (`FDHolds` depends on
+the relation; the R(A,B) -> R1(A), R2(B) split is not lossless; Heath's
+theorem, binary case). Nothing proves that `synthesize3NF` or `decomposeToBCNF`
+are lossless or dependency-preserving, and `Bridge.verifyProofPure` rejects
+every proof because no checker exists yet (fail-closed). Status:
+`docs/status/PROOF-STATUS.adoc`.
 
 Key types:
 * `FunDep` - Functional dependency X → Y
-* `FDHolds` - Proof that FD holds in relation
+* `FDHolds` - Proposition that an FD holds for the tuples of a given relation
+* `LosslessDecomposition` - Join of the projections equals the relation, for every relation satisfying the FDs
 * `FirstNormalForm` through `BCNF` - Normal form predicates
 * `NormalizationStep` - Transformation with proof
 

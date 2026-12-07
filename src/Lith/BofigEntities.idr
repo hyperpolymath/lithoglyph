@@ -5,7 +5,14 @@
 -- Covers: merge reversibility, alias uniqueness, Jaro-Winkler threshold
 -- validity, and entity type injectivity.
 --
--- INVARIANT: Zero believe_me. All proofs are constructive.
+-- INVARIANT: Zero believe_me.
+--
+-- STATUS: NOT ALL PROOFS ARE COMPLETE. `mergeUnmergeIdentity` (merge
+-- reversibility) ends in the open hole `?mergeUnmergeStep` in its inductive
+-- case, so merge reversibility is NOT proved. This module is also not listed
+-- in lithoglyph.ipkg, so no build checks it. Tracked as DOM-1 (OPEN) in
+-- docs/status/PROOF-STATUS.adoc. An earlier version of this header said
+-- "All proofs are constructive"; that was not true.
 
 module Lith.BofigEntities
 
@@ -229,16 +236,14 @@ mergeUnmergeIdentity original (a :: as) (AllNotInCons aNotInOrig restNotIn) (UCo
   -- AllNotIn), and elements from `adopted` are removed (they are in the
   -- removal set by construction).
   --
-  -- Full constructive proof deferred to the Lean 4 normalizer where
-  -- list lemmas (List.filter, List.append_assoc, etc.) are available as
-  -- simp lemmas.  Here we record the type-level statement that the
-  -- relationship holds.  The Lean 4 proof is in:
-  --   normalizer/Lithoglyph/BofigMergeReversibility.lean
+  -- OPEN: this case is not proved. It ends in the hole `?mergeUnmergeStep`.
+  -- An earlier comment here said the general inductive proof lives in
+  -- normalizer/Lithoglyph/BofigMergeReversibility.lean; no such file exists
+  -- in this repository, and no Lean proof of this statement exists either.
   --
-  -- NOTE: We do NOT use believe_me.  Instead we rely on the fact that
-  -- Idris2 will reduce `removeSome` on concrete inputs during type-checking
-  -- (the function is total and structurally recursive), and the Lean 4
-  -- normalizer carries the general inductive proof.
+  -- NOTE: We do NOT use believe_me.  Idris2 will reduce `removeSome` on
+  -- concrete inputs during type-checking, but that is not a proof of the
+  -- general statement.
   --
   -- For the Idris2 type-checker, we provide a rewrite-based proof that
   -- works when the function definitions are unfolded.
