@@ -34,7 +34,7 @@ Dependent types for FDs and normal form predicates.
 
 NOTE: The normaliser is *not verified*. `FunDep.lean` holds definitions plus a
 small set of regression theorems about those definitions (`FDHolds` depends on
-the relation; the R(A,B) -> R1(A), R2(B) split is not lossless; Heath's
+the relation; with no FDs the R(A,B) -> R1(A), R2(B) split is not lossless; Heath's
 theorem, binary case). Nothing proves that `synthesize3NF` or `decomposeToBCNF`
 are lossless or dependency-preserving, and `Bridge.verifyProofPure` rejects
 every proof because no checker exists yet (fail-closed). Status:

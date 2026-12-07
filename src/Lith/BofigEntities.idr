@@ -10,7 +10,9 @@
 -- STATUS: NOT ALL PROOFS ARE COMPLETE. `mergeUnmergeIdentity` (merge
 -- reversibility) ends in the open hole `?mergeUnmergeStep` in its inductive
 -- case, so merge reversibility is NOT proved. This module is also not listed
--- in lithoglyph.ipkg, so no build checks it. Tracked as DOM-1 (OPEN) in
+-- in lithoglyph.ipkg, so no build checks it. With Idris2 0.7.0 it does not
+-- even parse (`Expected 'in'` after that hole: the `rewrite` has no `in`), so
+-- nothing below is currently machine-checked. Tracked as DOM-1 (OPEN) in
 -- docs/status/PROOF-STATUS.adoc. An earlier version of this header said
 -- "All proofs are constructive"; that was not true.
 

@@ -207,6 +207,15 @@ def InRelation {s : Schema} (r : Relation s) (t : Tuple) : Prop :=
 def InJoinOfProjections (d : Decomposition) (r : Relation d.source) (t : Tuple) : Prop :=
   ∀ tgt, tgt ∈ d.targets → ∃ u, u ∈ r ∧ Tuple.agreeOn tgt.attributes t u
 
+/-- An FD is well-formed when both sides name only attributes of its schema.
+    Tuples are total functions on attribute names, so an FD that mentions an
+    attribute outside the schema would constrain values the schema does not
+    have. `FunDep` itself stays unconstrained (discovery records are
+    provisional); well-formedness is demanded where an FD is used as a premise. -/
+def FunDep.WellFormed {s : Schema} (fd : FunDep s) : Prop :=
+  (∀ a, a ∈ fd.determinant → a ∈ s.attributes) ∧
+  (∀ a, a ∈ fd.dependent → a ∈ s.attributes)
+
 /-- A decomposition is lossless with respect to the dependencies `fds` when,
     for every relation `r` over the source schema that satisfies `fds`, the
     natural join of the projections of `r` onto the targets equals `r`
@@ -221,6 +230,8 @@ def InJoinOfProjections (d : Decomposition) (r : Relation d.source) (t : Tuple) 
     Nothing in this file proves that `synthesize3NF` or `decomposeToBCNF`
     produce lossless decompositions. -/
 structure LosslessDecomposition (d : Decomposition) (fds : List (FunDep d.source)) : Prop where
+  /-- Every dependency used as a premise mentions only source attributes. -/
+  fdsWellFormed : ∀ fd, fd ∈ fds → fd.WellFormed
   /-- Join of projections = original relation, for every `r` satisfying `fds`. -/
   joinEqualsSource : ∀ r : Relation d.source,
     (∀ fd, fd ∈ fds → FDHolds fd r) →
@@ -237,8 +248,11 @@ def splitAB : Decomposition :=
     strictly larger relation. -/
 def lossyWitnessAB : Relation splitAB.source := [tupleAB "a1" "b1", tupleAB "a2" "b2"]
 
-/-- Splitting R(A, B) into R1(A) and R2(B) is NOT lossless: the join of the
-    projections of {(a1,b1), (a2,b2)} contains the spurious tuple (a1,b2). -/
+/-- With no functional dependencies, splitting R(A, B) into R1(A) and R2(B) is
+    NOT lossless: the join of the projections of {(a1,b1), (a2,b2)} contains
+    the spurious tuple (a1,b2). (The claim is for the empty FD list. Under an
+    FD such as ∅ → A, which forces A to be constant, the same split is
+    lossless.) -/
 theorem split_AB_not_lossless : ¬ LosslessDecomposition splitAB [] := by
   intro h
   have hiff := h.joinEqualsSource lossyWitnessAB (fun _ hfd => nomatch hfd) (tupleAB "a1" "b2")
@@ -259,24 +273,29 @@ theorem split_AB_not_lossless : ¬ LosslessDecomposition splitAB [] := by
   · simp [tupleAB] at hA
 
 /-- The identity decomposition (a schema "split" into itself) is lossless. -/
-theorem identity_lossless (s : Schema) (fds : List (FunDep s)) :
+theorem identity_lossless (s : Schema) (fds : List (FunDep s))
+    (hwf : ∀ fd, fd ∈ fds → fd.WellFormed) :
     LosslessDecomposition { source := s, targets := [s] } fds := by
-  refine ⟨fun r _ t => ⟨fun h => h s (List.mem_singleton.mpr rfl), fun h tgt htgt => ?_⟩⟩
+  refine ⟨hwf, fun r _ t => ⟨fun h => h s (List.mem_singleton.mpr rfl), fun h tgt htgt => ?_⟩⟩
   rw [List.mem_singleton.mp htgt]
   exact h
 
 /-- Heath's theorem, binary case. Splitting `s` into `t1` and `t2` is lossless
     with respect to an FD X → Y when both targets stay inside `s`, together
-    cover `s`, both contain X, and every attribute of `t1` outside `t2` is in Y. -/
+    cover `s`, both contain X, Y is inside `s`, and every attribute of `t1`
+    outside `t2` is in Y. -/
 theorem heath_lossless (s : Schema) (fd : FunDep s) (t1 t2 : Schema)
     (h1 : ∀ a, a ∈ t1.attributes → a ∈ s.attributes)
     (h2 : ∀ a, a ∈ t2.attributes → a ∈ s.attributes)
     (hcover : ∀ a, a ∈ s.attributes → a ∈ t1.attributes ∨ a ∈ t2.attributes)
     (hdet1 : ∀ a, a ∈ fd.determinant → a ∈ t1.attributes)
     (hdet2 : ∀ a, a ∈ fd.determinant → a ∈ t2.attributes)
+    (hdepS : ∀ a, a ∈ fd.dependent → a ∈ s.attributes)
     (hdep : ∀ a, a ∈ t1.attributes → a ∈ t2.attributes ∨ a ∈ fd.dependent) :
     LosslessDecomposition { source := s, targets := [t1, t2] } [fd] := by
-  refine ⟨fun r hfds t => ⟨fun hjoin => ?_, fun hin tgt htgt => ?_⟩⟩
+  refine ⟨fun fd' hfd' => ?_, fun r hfds t => ⟨fun hjoin => ?_, fun hin tgt htgt => ?_⟩⟩
+  · rw [List.mem_singleton.mp hfd']
+    exact ⟨fun a ha => h1 a (hdet1 a ha), hdepS⟩
   · obtain ⟨u1, hu1, ha1⟩ := hjoin t1 (by simp)
     obtain ⟨u2, hu2, ha2⟩ := hjoin t2 (by simp)
     have hfd := (hfds fd (by simp)).proof u1 u2 hu1 hu2

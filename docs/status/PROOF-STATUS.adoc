@@ -37,7 +37,7 @@ and `Bridge.verifyProofPure` rejects every proof because no checker exists.
 | ID | Proof | Prover | File | Date | Verified By
 
 | DOM-2 | `FDHolds` is relative to the relation: holds vacuously in the empty relation (`fdHolds_empty`), and can hold in one relation while failing in another (`fdHolds_depends_on_relation`) | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext, Classical.choice
-| DOM-3 | Splitting R(A,B) into R1(A), R2(B) is NOT a `LosslessDecomposition` (`split_AB_not_lossless`); identity decomposition is (`identity_lossless`); Heath's theorem, binary case (`heath_lossless`) | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext
+| DOM-3 | With no FDs (empty FD list), splitting R(A,B) into R1(A), R2(B) is NOT a `LosslessDecomposition` (`split_AB_not_lossless`); identity decomposition is (`identity_lossless`); Heath's theorem, binary case (`heath_lossless`) | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext
 | DOM-4 | `verifyProofPure` accepts no proof (`verifyProofPure_rejects_all`) — a fail-closed guarantee about a stub, not a verification result | Lean 4.15.0 | normalizer/lean/Bridge.lean | 2026-12-07 | `lake build` in normalizer/lean; no axioms
 |===
 
@@ -76,7 +76,7 @@ prover.
 | ABI-5 | C ABI compliance | ABI | Idris2 | P1 | 4h
 | TP-1 | Core data type well-formedness | TP | Idris2 | P1 | 4h
 | TP-2 | Public API type safety | TP | Lean4 | P2 | 4h
-| DOM-1 | *OPEN* — Bofig merge reversibility: `mergeUnmergeIdentity` in `src/Lith/BofigEntities.idr` ends in the hole `?mergeUnmergeStep` (inductive case). Not proved. The module is not in `lithoglyph.ipkg`, so no build checks it. | DOM | Idris2 | P1 | unestimated
+| DOM-1 | *OPEN* — Bofig merge reversibility: `mergeUnmergeIdentity` in `src/Lith/BofigEntities.idr` ends in the hole `?mergeUnmergeStep` (inductive case). Not proved. The module is not in `lithoglyph.ipkg`, so no build checks it. Checked 2026-12-07 with Idris2 0.7.0: `idris2 --check Lith/BofigEntities.idr` fails to parse at that point (`Expected 'in'`: the `rewrite` before the hole has no `in`), on `main` as well as here, so nothing in the module is currently machine-checked. | DOM | Idris2 | P1 | unestimated
 |===
 
 === Not tracked above (no obligation stated yet)
@@ -94,8 +94,12 @@ prover.
 # Check all Idris2 proofs
 just proof-check-idris2
 
-# Check all Lean4 proofs
+# Check all Lean4 proofs under verification/proofs/lean4
 just proof-check-lean4
+
+# Check the Lean normaliser theorems (DOM-2..DOM-4) and run its tests.
+# proof-check-lean4 does NOT cover normalizer/lean.
+just test-lean
 
 # Check all Agda proofs
 just proof-check-agda
