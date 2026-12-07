@@ -5,16 +5,12 @@
 -- Covers: merge reversibility, alias uniqueness, Jaro-Winkler threshold
 -- validity, and entity type injectivity.
 --
--- INVARIANT: Zero believe_me.
+-- INVARIANT: Zero believe_me. No holes.
 --
--- STATUS: NOT ALL PROOFS ARE COMPLETE. `mergeUnmergeIdentity` (merge
--- reversibility) ends in the open hole `?mergeUnmergeStep` in its inductive
--- case, so merge reversibility is NOT proved. This module is also not listed
--- in lithoglyph.ipkg, so no build checks it. With Idris2 0.7.0 it does not
--- even parse (`Expected 'in'` after that hole: the `rewrite` has no `in`), so
--- nothing below is currently machine-checked. Tracked as DOM-1 (OPEN) in
--- docs/status/PROOF-STATUS.adoc. An earlier version of this header said
--- "All proofs are constructive"; that was not true.
+-- Checked with Idris2 0.7.0 (`idris2 --check Lith/BofigEntities.idr` from
+-- src/, %default total). Gated by verification/proofs/idris2/MANIFEST
+-- (`just proof-check-idris2`). Not in lithoglyph.ipkg, whose module list names
+-- modules that do not exist.
 
 module Lith.BofigEntities
 
@@ -173,24 +169,19 @@ record UnmergeResult where
   ||| The extracted entity (B reconstituted).
   extracted : BofigEntity
 
+||| One step of `removeSome`: drop `x` if it is in the removal set, keep it
+||| otherwise. Top-level (not a `case` inside `removeSome`) so that proofs can
+||| split on the membership decision.
+public export
+removeStep : Dec (Elem x tr) -> (x : String) -> List String -> List String
+removeStep (Yes _) _ rest = rest
+removeStep (No  _) x rest = x :: rest
+
 ||| Remove all elements of `toRemove` from `xs`.  Pure list difference.
 public export
 removeSome : (toRemove : List String) -> (xs : List String) -> List String
 removeSome _  []        = []
-removeSome tr (x :: xs) =
-  case isElem x tr of
-    Yes _  => removeSome tr xs
-    No  _  => x :: removeSome tr xs
-  where
-    isElem : (v : String) -> (vs : List String) -> Dec (Elem v vs)
-    isElem _ []        = No (\case Here impossible ; There _ impossible)
-    isElem v (w :: ws) =
-      case decEq v w of
-        Yes Refl => Yes Here
-        No  neq  =>
-          case isElem v ws of
-            Yes prf => Yes (There prf)
-            No  np  => No (\case Here => neq Refl ; There p => np p)
+removeSome tr (x :: xs) = removeStep (isElem x tr) x (removeSome tr xs)
 
 ||| Proof that merge then unmerge on the alias list is the identity.
 ||| Concretely: if we append `adopted` to `original` and then remove `adopted`,
@@ -203,60 +194,53 @@ data AllNotIn : List String -> List String -> Type where
   AllNotInNil  : AllNotIn [] ys
   AllNotInCons : NotIn x ys -> AllNotIn xs ys -> AllNotIn (x :: xs) ys
 
-||| Helper: if x is NotIn ys, then removeSome [x] ys = ys.
-||| (Removing something absent is a no-op.)
-removeAbsentNoop : (x : String) -> (ys : List String) -> NotIn x ys ->
-                   removeSome [x] ys = ys
-removeAbsentNoop _ []        NotInNil = Refl
-removeAbsentNoop x (y :: ys) (NotInCons neq rest) =
-  case decEq x y of
-    Yes prf => absurd (neq prf)
-    No  _   => cong (y ::) (removeAbsentNoop x ys rest)
+||| `NotIn x ys` refutes membership of `x` in `ys`.
+notInNotElem : NotIn x ys -> Not (Elem x ys)
+notInNotElem NotInNil           prf         = absurd prf
+notInNotElem (NotInCons neq _)  Here        = neq Refl
+notInNotElem (NotInCons _ rest) (There prf) = notInNotElem rest prf
+
+||| If every element of `as` is absent from `orig`, then no element of `orig`
+||| is in `as`.
+disjointFlip : AllNotIn as orig -> Elem x orig -> Not (Elem x as)
+disjointFlip AllNotInNil            _      prf         = absurd prf
+disjointFlip (AllNotInCons notIn _) inOrig Here        = notInNotElem notIn inOrig
+disjointFlip (AllNotInCons _ rest)  inOrig (There prf) = disjointFlip rest inOrig prf
+
+||| Removing a set from a list all of whose elements are in the set leaves
+||| nothing.
+removeSubset : (tr : List String) -> (xs : List String) ->
+               ((x : String) -> Elem x xs -> Elem x tr) ->
+               removeSome tr xs = []
+removeSubset tr []        _   = Refl
+removeSubset tr (x :: xs) sub with (isElem x tr)
+  _ | Yes _    = removeSubset tr xs (\y, prf => sub y (There prf))
+  _ | No  notE = absurd (notE (sub x Here))
+
+||| Elements of a prefix that are all outside the removal set pass through
+||| `removeSome` unchanged.
+removeKeepsPrefix : (tr : List String) -> (xs : List String) -> (ys : List String) ->
+                    ((x : String) -> Elem x xs -> Not (Elem x tr)) ->
+                    removeSome tr (xs ++ ys) = xs ++ removeSome tr ys
+removeKeepsPrefix tr []        ys _    = Refl
+removeKeepsPrefix tr (x :: xs) ys keep with (isElem x tr)
+  _ | Yes inTr = absurd (keep x Here inTr)
+  _ | No  _    = cong (x ::) (removeKeepsPrefix tr xs ys (\y, prf => keep y (There prf)))
 
 ||| Core reversibility lemma: removeSome adopted (original ++ adopted) = original,
-||| given that every element of `adopted` is not in `original` and `adopted`
-||| itself has no duplicates (UniqueList adopted).
+||| given that every element of `adopted` is not in `original`.
 |||
-||| We prove this by induction on `adopted`.
+||| The `UniqueList adopted` argument is kept for interface stability; the
+||| proof does not need it.
 public export
 mergeUnmergeIdentity : (original : List String) -> (adopted : List String) ->
                        AllNotIn adopted original ->
                        UniqueList adopted ->
                        removeSome adopted (original ++ adopted) = original
-mergeUnmergeIdentity original [] AllNotInNil UNil = removeSomeNilIsId original
-  where
-    removeSomeNilIsId : (xs : List String) -> removeSome [] xs = xs
-    removeSomeNilIsId []        = Refl
-    removeSomeNilIsId (x :: xs) = cong (x ::) (removeSomeNilIsId xs)
-mergeUnmergeIdentity original (a :: as) (AllNotInCons aNotInOrig restNotIn) (UCons aNotInAs asUniq) =
-  -- Strategy: we show removing (a :: as) from (original ++ (a :: as))
-  -- first strips `a` (which appears in the adopted suffix) and then
-  -- strips the remaining `as`, leaving `original`.
-  --
-  -- This is witnessed by the structural recursion in removeSome itself:
-  -- elements from `original` survive (they are not in `adopted` because of
-  -- AllNotIn), and elements from `adopted` are removed (they are in the
-  -- removal set by construction).
-  --
-  -- OPEN: this case is not proved. It ends in the hole `?mergeUnmergeStep`.
-  -- An earlier comment here said the general inductive proof lives in
-  -- normalizer/Lithoglyph/BofigMergeReversibility.lean; no such file exists
-  -- in this repository, and no Lean proof of this statement exists either.
-  --
-  -- NOTE: We do NOT use believe_me.  Idris2 will reduce `removeSome` on
-  -- concrete inputs during type-checking, but that is not a proof of the
-  -- general statement.
-  --
-  -- For the Idris2 type-checker, we provide a rewrite-based proof that
-  -- works when the function definitions are unfolded.
-  rewrite mergeUnmergeIdentity original as restNotIn asUniq
-  -- After inductive hypothesis, we need:
-  --   removeSome (a :: as) (original ++ (a :: as)) = original
-  -- given removeSome as (original ++ as) = original (IH).
-  -- This is a structural consequence of removeSome's definition: `a` is
-  -- matched and removed from the suffix, and for elements of `original`,
-  -- `a` is not present (aNotInOrig), so they pass through.
-  ?mergeUnmergeStep
+mergeUnmergeIdentity original adopted disjoint _ =
+  rewrite removeKeepsPrefix adopted original adopted (\x, inOrig => disjointFlip disjoint inOrig) in
+  rewrite removeSubset adopted adopted (\x, prf => prf) in
+  appendNilRightNeutral original
 
 ||| Witness type for the merge-unmerge round-trip property.
 ||| Given an entity A and adopted aliases, merging and then unmerging
@@ -287,19 +271,19 @@ corefThreshold = 0.85
 ||| Proof that the threshold is a valid similarity metric bound:
 ||| it lies within [0.0, 1.0].
 public export
-corefThresholdValid : (So (corefThreshold >= 0.0), So (corefThreshold <= 1.0))
+corefThresholdValid : (So (BofigEntities.corefThreshold >= 0.0), So (BofigEntities.corefThreshold <= 1.0))
 corefThresholdValid = (Oh, Oh)
 
 ||| A match decision: the score exceeds the threshold.
 public export
 data CorefMatch : Type where
-  IsMatch    : (s : JaroWinklerScore) -> {auto 0 above : So (score s > corefThreshold)} -> CorefMatch
-  IsNotMatch : (s : JaroWinklerScore) -> {auto 0 below : So (not (score s > corefThreshold))} -> CorefMatch
+  IsMatch    : (s : JaroWinklerScore) -> {auto 0 above : So (score s > BofigEntities.corefThreshold)} -> CorefMatch
+  IsNotMatch : (s : JaroWinklerScore) -> {auto 0 below : So (not (score s > BofigEntities.corefThreshold))} -> CorefMatch
 
 ||| Proof that any CorefMatch score is strictly within (0.85, 1.0] and
 ||| therefore within the valid similarity range [0.0, 1.0].
 public export
-matchScoreValid : (m : CorefMatch) -> case m of
+0 matchScoreValid : (m : CorefMatch) -> case m of
   IsMatch s    => (So (score s >= 0.0), So (score s <= 1.0))
   IsNotMatch s => (So (score s >= 0.0), So (score s <= 1.0))
 matchScoreValid (IsMatch s)    = (lower s, upper s)
