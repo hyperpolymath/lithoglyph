@@ -282,7 +282,7 @@ unsafe impl Sync for TxnHandle {}
 
 impl Drop for DbHandle {
     fn drop(&mut self) {
-        if let Some(ptr) = self.lith.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(ptr) = self.lith.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             // SAFETY: this is the last owner. Explicit close clears the same slot.
             unsafe { lith_db_close(ptr) };
         }
@@ -291,9 +291,9 @@ impl Drop for DbHandle {
 
 impl Drop for TxnHandle {
     fn drop(&mut self) {
-        let parent = self.db.lith.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = self.db.lith.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if parent.is_some() {
-            if let Some(ptr) = self.lith_txn.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(ptr) = self.lith_txn.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                 // SAFETY: the parent remains open under its lock. This is the
                 // last resource owner, and commit/abort clear the slot.
                 unsafe { lith_txn_abort(ptr) };

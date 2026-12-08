@@ -23,7 +23,8 @@ typedef struct DbHandle DbHandle;
 typedef struct TxnHandle TxnHandle;
 typedef struct { DbHandle *handle; } DbSlot;
 typedef struct { TxnHandle *handle; DbSlot *parent; } TxnSlot;
-static ErlNifResourceType *db_type, *txn_type;
+static ErlNifResourceType *db_type;
+static ErlNifResourceType *txn_type;
 extern void lith_drop_db_handle(DbHandle *);
 extern void lith_drop_txn_handle(TxnHandle *);
 
