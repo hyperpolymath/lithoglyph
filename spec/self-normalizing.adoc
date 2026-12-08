@@ -127,7 +127,7 @@ structure FunDep (Schema : Type) where
 
 /-- Proof that the FD holds in a given relation -/
 structure FDHolds (fd : FunDep Schema) (r : Relation Schema) : Prop where
-  proof : ∀ t1 t2 : Tuple Schema,
+  proof : ∀ t1 t2 : Tuple Schema, t1 ∈ r → t2 ∈ r →
     (∀ a ∈ fd.determinant, t1.get a = t2.get a) →
     (∀ a ∈ fd.dependent, t1.get a = t2.get a)
 ----

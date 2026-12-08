@@ -6,6 +6,19 @@
 
 Initial development phase.
 
+== Recent work
+
+=== 2026-12 — proof-audit fixes (hyperpolymath/lithoglyph#80, open)
+* [x] `FDHolds` depends on its relation; regression theorems
+* [x] `LosslessDecomposition` is a real statement; `split_AB_not_lossless`, `heath_lossless`
+* [x] `verifyProofPure` fails closed; one-byte proof rejected by test
+* [x] `mergeUnmergeIdentity` proved in Idris2 and gated (DOM-1)
+* [ ] Replace the ten template stubs in `verification/proofs/` with real proofs (owner ruling; scope to confirm)
+* [ ] Correct the remaining "verified normaliser" claims (SECURITY, WHITEPAPER, docs/lithoglyph/ROADMAP, CHANGELOG, spec)
+* [ ] Repair CI: lockfile pin for secret scans, SonarQube authorisation, `just` on the E2E runner
+
+The Lean normaliser is not verified. Detail: link:../handover/2026-12-08-audit-fixes.adoc[handover note], link:PROOF-STATUS.adoc[proof status].
+
 == Milestones
 
 === v0.1.0 - Foundation

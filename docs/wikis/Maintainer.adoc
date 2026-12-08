@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Maintainer guide: gates and their limits
+
+_Staged 2026-12-08; not yet synchronised to the forge wiki, not BerryWiki-checked._
+
+* Golden path: `just test && just quality`. `just test` now includes `test-lean` and builds the FFI test binary first.
+* `fmt-check` and `lint` are placeholders; a green `quality` is weak evidence.
+* `just proof-check-idris2` reads `verification/proofs/idris2/MANIFEST` and fails on open `?holes`. `just proof-check-lean4` does not cover `normalizer/lean`; `just test-lean` does.
+* Known red CI on main: secret scans (lockfile pin), SonarQube (authorisation), E2E template smoke (`just` missing). The secret scans are not running at all.
+* Open decisions: see link:../handover/2026-12-08-audit-fixes.adoc[handover note].

@@ -134,6 +134,7 @@ Lithoglyph is structured in layers, each with a specific language and responsibi
 * Proof-carrying schema evolution
 * Narrative explanations for all normalization decisions
 * See link:spec/self-normalizing.adoc[Self-Normalizing Specification]
+* Status: design goal. The Lean side is *not verified* and its proof checker rejects every proof; see link:docs/status/PROOF-STATUS.adoc[proof status]
 
 ==== Form.ControlPlane (Elixir/OTP, optional)
 * Out-of-process core engine via port

@@ -8,3 +8,4 @@ verification/proofs/idris2|ABI/Layout.idr|quarantine| Undefined name NonZero (ne
 verification/proofs/idris2|ABI/Platform.idr|quarantine| Undefined name LTE (needs Data.Nat); then Undefined name lteRefl
 verification/proofs/idris2|ABI/Pointers.idr|quarantine| .nonNull declared at quantity 0 (erased) yet projected into a value position, plus a unification failure — design decision, not a typo
 verification/proofs/idris2|ABI/Compliance.idr|quarantine| depends on quarantined ABI.Layout / ABI.Platform
+src|Lith/BofigEntities.idr|gated| Bofig merge reversibility (DOM-1): mergeUnmergeIdentity, no holes, no believe_me; checked 2026-12-07 with idris2 0.7.0
