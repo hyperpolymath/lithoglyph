@@ -1,3 +1,4 @@
-# Published journal and superblock golden vectors; the database UUID is part of the expected bytes.
+# The fixed UUID in this on-disk superblock is part of the expected text vector.
 test-vectors/blocks/superblock.txt
+# The journal vector repeats the fixed example UUID in its encoded payloads.
 test-vectors/encoding/journal-entry.json
