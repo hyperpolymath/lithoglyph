@@ -25,10 +25,18 @@ jobs:
     env:
       HAS_SCANNER_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
     steps:
-      - name: Monitor outbound connections
+      - name: Restrict outbound connections
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >-
+            api.github.com:443
+            github.com:443
+            binaries.sonarsource.com:443
+            sonarcloud.io:443
+            api.sonarcloud.io:443
+            scanner.sonarcloud.io:443
+            analysis-sensorcache-eu-central-1-prod.s3.amazonaws.com:443
       - name: Checkout
         if: env.HAS_SCANNER_TOKEN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
