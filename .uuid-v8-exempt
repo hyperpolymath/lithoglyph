@@ -1,0 +1,3 @@
+# Published journal and superblock golden vectors; the database UUID is part of the expected bytes.
+test-vectors/blocks/superblock.txt
+test-vectors/encoding/journal-entry.json

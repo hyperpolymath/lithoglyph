@@ -59,7 +59,7 @@ Deny: **Nix, yarn, new TypeScript application code, Python, Go, AGPL**. Use Guix
 
 # This repo: `lithoglyph`  ·  clade `UNASSIGNED-lithoglyph`
 
-- **Identity** — uuid `5f00f3e6-08a2-52cc-b8da-7b2f9e5036d1`; clade `UNASSIGNED` (secondary ``); born 2026-07-21; forge `hyperpolymath/lithoglyph`.
+- **Identity** — uuid `a43e4aa0-6ae4-8f4c-a23e-c6772e01a753`; clade `UNASSIGNED` (secondary ``); born 2026-07-21; forge `hyperpolymath/lithoglyph`.
 - **IS** — Narrative-first, reversible, audit-grade database for domains
 - **IS-NOT** — (not yet declared — add ECOSYSTEM.what-this-is-not)
 - **Where it sits** — pipeline position ****; chain ``; coordination = ``.
