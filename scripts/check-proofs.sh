@@ -86,6 +86,16 @@ check_one() {
     coq)    out="$(cd "$ROOT/$root" && coqc           "$rel" 2>&1)"; rc=$? ;;
   esac
   set -e
+  # idris2 --check exits 0 with no Error: line on a module that still has an
+  # open hole (?name). A hole is an unproved obligation, so a gated module with
+  # one must fail. Line comments (-- and |||) are stripped before matching.
+  if [ "$PROVER" = idris2 ] && [ "$rc" -eq 0 ]; then
+    local holes
+    holes="$(sed -E 's/(--|\|\|\|).*$//' "$ROOT/$root/$rel" | grep -nE "(^|[^A-Za-z0-9_'])\?[A-Za-z_][A-Za-z0-9_']*" || true)"
+    if [ -n "$holes" ]; then
+      LAST_OUT="open hole(s) in $root/$rel:"$'\n'"$holes"; return 1
+    fi
+  fi
   if [ "$rc" -eq 0 ] && { [ -z "$ERROR_RE" ] || ! grep -qE "$ERROR_RE" <<<"$out"; }; then
     LAST_OUT=""; return 0
   fi
@@ -159,7 +169,10 @@ echo "=== manifest coverage ($PROOF_DIR) ==="
 listed="$(sort -u "$listed_tmp")"
 found="$(cd "$ROOT" && find "$PROOF_DIR" -name "*.$EXT" -not -path '*/build/*' 2>/dev/null | sort)"
 unlisted="$(comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$found") || true)"
-missing="$(comm -23 <(printf '%s\n' "$listed") <(printf '%s\n' "$found") || true)"
+# A listed module is stale iff its file does not exist. Entries may name a
+# source root outside $PROOF_DIR (e.g. src|Lith/BofigEntities.idr), so test the
+# file itself rather than comparing against the $PROOF_DIR scan.
+missing="$(while IFS= read -r p; do [ -z "$p" ] || [ -f "$ROOT/$p" ] || printf '%s\n' "$p"; done <<<"$listed")"
 
 if [ -n "${unlisted//[[:space:]]/}" ]; then
   echo "FAIL: .$EXT proofs on disk but absent from $MANIFEST_FILE:"
