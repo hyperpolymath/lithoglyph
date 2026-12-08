@@ -16,11 +16,15 @@
 | Security (SEC) | 0 | 0 | 0 | 0 | 0
 | Concurrency (CONC) | 0 | 0 | 0 | 0 | 0
 | Algorithm (ALG) | 0 | 0 | 0 | 0 | 0
-| Domain (DOM) | 0 | 0 | 0 | 0 | 0
-| *Total* | *7* | *0* | *0* | *0* | *7*
+| Domain (DOM) | 4 | 4 | 0 | 0 | 0
+| *Total* | *11* | *4* | *0* | *0* | *7*
 |===
 
-*Overall*: 0% proven
+*Overall*: 4 of 11 tracked obligations have a checked proof: Bofig merge
+reversibility in Idris2 (DOM-1) and three regression theorems about the Lean
+normaliser's _definitions_ (DOM-2 to DOM-4 below). *The Lean normaliser is not verified*: nothing proves that
+`synthesize3NF` or `decomposeToBCNF` are lossless or dependency-preserving,
+and `Bridge.verifyProofPure` rejects every proof because no checker exists.
 
 == Proofs Done
 
@@ -32,8 +36,15 @@
 |===
 | ID | Proof | Prover | File | Date | Verified By
 
-| — | No proofs completed yet | — | — | — | —
+| DOM-1 | Bofig merge reversibility: `mergeUnmergeIdentity` (`removeSome adopted (original ++ adopted) = original` when the two lists are disjoint). No holes, no `believe_me`, `%default total`. `removeSome` was restructured (top-level `removeStep`) to make it provable | Idris2 0.7.0 | src/Lith/BofigEntities.idr | 2026-12-07 | `just proof-check-idris2` (MANIFEST entry, gated; the gate now also fails on open holes)
+| DOM-2 | `FDHolds` is relative to the relation: holds vacuously in the empty relation (`fdHolds_empty`), and can hold in one relation while failing in another (`fdHolds_depends_on_relation`) | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext, Classical.choice
+| DOM-3 | With no FDs (empty FD list), splitting R(A,B) into R1(A), R2(B) is NOT a `LosslessDecomposition` (`split_AB_not_lossless`); identity decomposition is (`identity_lossless`); Heath's theorem, binary case (`heath_lossless`) | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext
+| DOM-4 | `verifyProofPure` accepts no proof (`verifyProofPure_rejects_all`) — a fail-closed guarantee about a stub, not a verification result | Lean 4.15.0 | normalizer/lean/Bridge.lean | 2026-12-07 | `lake build` in normalizer/lean; no axioms
 |===
+
+DOM-1 is an engineering proof (Idris2); DOM-2 to DOM-4 are engineering/regression theorems, not graded theory theorems: no
+Proof Witness Grade is claimed, and they have not been rechecked in a second
+prover.
 
 == Proofs In Progress
 
@@ -68,6 +79,14 @@
 | TP-2 | Public API type safety | TP | Lean4 | P2 | 4h
 |===
 
+=== Not tracked above (no obligation stated yet)
+
+* Losslessness and dependency preservation of `synthesize3NF` and
+  `decomposeToBCNF` (normalizer/lean/FunDep.lean) — no theorem exists.
+* `LosslessDenormalization` and `QueryEquivalent` (same file) have fields of
+  type `True`; they assert nothing.
+* A real proof checker behind `verifyProofPure` / `lith_proof_verify`.
+
 == Verification Commands
 
 [source,bash]
@@ -75,8 +94,12 @@
 # Check all Idris2 proofs
 just proof-check-idris2
 
-# Check all Lean4 proofs
+# Check all Lean4 proofs under verification/proofs/lean4
 just proof-check-lean4
+
+# Check the Lean normaliser theorems (DOM-2..DOM-4) and run its tests.
+# proof-check-lean4 does NOT cover normalizer/lean.
+just test-lean
 
 # Check all Agda proofs
 just proof-check-agda
@@ -98,4 +121,6 @@ panic-attack assail --proofs-only
 | Date | Change | By
 
 | 2026-04-04 | Initial proof status tracking | Template
+| 2026-12-07 | Audit fixes: `FDHolds` and `LosslessDecomposition` redefined with regression theorems (DOM-2, DOM-3); `verifyProofPure` made fail-closed (DOM-4); `?mergeUnmergeStep` recorded as OPEN (DOM-1) | Audit follow-up
+| 2026-12-07 | DOM-1 closed: `mergeUnmergeIdentity` proved and gated; `check-proofs.sh idris2` now fails on open holes | Audit follow-up
 |===

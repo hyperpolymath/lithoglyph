@@ -43,11 +43,65 @@ structure FunDep (s : Schema) where
   sampleSize : Option Nat := none
   deriving Repr
 
-/-- Proof that a functional dependency holds in a relation -/
+/-- Two tuples agree on every attribute in `attrs`. -/
+def Tuple.agreeOn (attrs : List Attribute) (t u : Tuple) : Prop :=
+  ∀ a, a ∈ attrs → t a = u a
+
+/-- Proof that a functional dependency holds in a relation `r`: any two tuples
+    *that are members of `r`* and agree on the determinant also agree on the
+    dependent.
+
+    Before 2026-12-07 this definition never mentioned `r`: it quantified over
+    every conceivable tuple, so `FDHolds fd r1 ↔ FDHolds fd r2` for all
+    relations and a non-trivial FD "did not hold" even in the empty relation.
+    The regression theorems `fdHolds_empty` and `fdHolds_depends_on_relation`
+    below pin the corrected meaning. -/
 structure FDHolds {s : Schema} (fd : FunDep s) (r : Relation s) : Prop where
-  proof : ∀ t1 t2 : Tuple,
+  proof : ∀ t1 t2 : Tuple, t1 ∈ r → t2 ∈ r →
     (∀ a, a ∈ fd.determinant → t1 a = t2 a) →
     (∀ a, a ∈ fd.dependent → t1 a = t2 a)
+
+/-! ## Regression theorems for `FDHolds` -/
+
+/-- Every FD holds (vacuously) in the empty relation. -/
+theorem fdHolds_empty {s : Schema} (fd : FunDep s) : FDHolds fd ([] : Relation s) :=
+  ⟨fun _ _ h1 _ _ => nomatch h1⟩
+
+/-- Every FD holds in a one-tuple relation. -/
+theorem fdHolds_singleton {s : Schema} (fd : FunDep s) (t : Tuple) :
+    FDHolds fd ([t] : Relation s) := by
+  refine ⟨fun t1 t2 h1 h2 _ a _ => ?_⟩
+  rw [List.mem_singleton.mp h1, List.mem_singleton.mp h2]
+
+/-- Schema R(A, B), used by the regression theorems. -/
+def exampleAB : Schema := { attributes := ["A", "B"] }
+
+/-- The FD A → B over R(A, B). -/
+def exampleAtoB : FunDep exampleAB := { determinant := ["A"], dependent := ["B"] }
+
+/-- The tuple (A = a, B = b) over R(A, B); undefined elsewhere. -/
+def tupleAB (a b : String) : Tuple := fun attr =>
+  if attr = "A" then some a else if attr = "B" then some b else none
+
+/-- A relation over R(A, B) that violates A → B: same A, different B. -/
+def violatingAB : Relation exampleAB := [tupleAB "a" "b1", tupleAB "a" "b2"]
+
+/-- A → B does not hold in `violatingAB`. -/
+theorem not_fdHolds_violatingAB : ¬ FDHolds exampleAtoB violatingAB := by
+  intro h
+  have hB := h.proof (tupleAB "a" "b1") (tupleAB "a" "b2")
+    (by simp [violatingAB]) (by simp [violatingAB])
+    (by intro a ha; simp [exampleAtoB] at ha; subst ha; simp [tupleAB])
+    "B" (by simp [exampleAtoB])
+  simp [tupleAB] at hB
+
+/-- `FDHolds` genuinely depends on the relation: the same FD holds in one
+    relation and fails in another. (Under the old definition the two were
+    provably equivalent for every pair of relations.) -/
+theorem fdHolds_depends_on_relation :
+    ∃ (s : Schema) (fd : FunDep s) (r1 r2 : Relation s),
+      FDHolds fd r1 ∧ ¬ FDHolds fd r2 :=
+  ⟨exampleAB, exampleAtoB, [], violatingAB, fdHolds_empty _, not_fdHolds_violatingAB⟩
 
 /-! # Attribute Set Operations -/
 
@@ -143,14 +197,120 @@ structure NormalizationStep where
   narrative : String
   deriving Repr
 
-/-- Proof that a decomposition is lossless (can be reversed via join).
-    A decomposition R into R1, R2, ..., Rn is lossless if the natural join
-    of all Ri equals R. This holds when for every pair (Ri, Rj), the common
-    attributes form a superkey for at least one of them. -/
-structure LosslessDecomposition (d : Decomposition) : Prop where
-  /-- For each pair of target schemas, common attributes determine one -/
-  commonAttrsFormKey : ∀ t ∈ d.targets,
-    (t.attributes.filter (· ∈ d.source.attributes)).length > 0
+/-- `t` is (up to the source attributes) a tuple of `r`. -/
+def InRelation {s : Schema} (r : Relation s) (t : Tuple) : Prop :=
+  ∃ u, u ∈ r ∧ Tuple.agreeOn s.attributes t u
+
+/-- `t` is in the natural join of the projections of `r` onto the targets of
+    `d`: for every target schema, `t` restricted to that target's attributes is
+    the restriction of some tuple of `r`. -/
+def InJoinOfProjections (d : Decomposition) (r : Relation d.source) (t : Tuple) : Prop :=
+  ∀ tgt, tgt ∈ d.targets → ∃ u, u ∈ r ∧ Tuple.agreeOn tgt.attributes t u
+
+/-- An FD is well-formed when both sides name only attributes of its schema.
+    Tuples are total functions on attribute names, so an FD that mentions an
+    attribute outside the schema would constrain values the schema does not
+    have. `FunDep` itself stays unconstrained (discovery records are
+    provisional); well-formedness is demanded where an FD is used as a premise. -/
+def FunDep.WellFormed {s : Schema} (fd : FunDep s) : Prop :=
+  (∀ a, a ∈ fd.determinant → a ∈ s.attributes) ∧
+  (∀ a, a ∈ fd.dependent → a ∈ s.attributes)
+
+/-- A decomposition is lossless with respect to the dependencies `fds` when,
+    for every relation `r` over the source schema that satisfies `fds`, the
+    natural join of the projections of `r` onto the targets equals `r`
+    (as sets of tuples, compared on the source attributes).
+
+    Before 2026-12-07 this structure only required each target to share one
+    attribute with the source, which the textbook lossy split of R(A, B) into
+    R1(A) and R2(B) satisfies. `split_AB_not_lossless` below is the regression
+    theorem; `heath_lossless` shows the corrected definition is satisfiable by
+    the standard sufficient condition.
+
+    Nothing in this file proves that `synthesize3NF` or `decomposeToBCNF`
+    produce lossless decompositions. -/
+structure LosslessDecomposition (d : Decomposition) (fds : List (FunDep d.source)) : Prop where
+  /-- Every dependency used as a premise mentions only source attributes. -/
+  fdsWellFormed : ∀ fd, fd ∈ fds → fd.WellFormed
+  /-- Join of projections = original relation, for every `r` satisfying `fds`. -/
+  joinEqualsSource : ∀ r : Relation d.source,
+    (∀ fd, fd ∈ fds → FDHolds fd r) →
+    ∀ t : Tuple, InJoinOfProjections d r t ↔ InRelation r t
+
+/-! ## Regression theorems for `LosslessDecomposition` -/
+
+/-- The textbook lossy decomposition: R(A, B) into R1(A) and R2(B). -/
+def splitAB : Decomposition :=
+  { source := exampleAB
+    targets := [{ attributes := ["A"] }, { attributes := ["B"] }] }
+
+/-- A relation over R(A, B) whose projections onto A and B re-join to a
+    strictly larger relation. -/
+def lossyWitnessAB : Relation splitAB.source := [tupleAB "a1" "b1", tupleAB "a2" "b2"]
+
+/-- With no functional dependencies, splitting R(A, B) into R1(A) and R2(B) is
+    NOT lossless: the join of the projections of {(a1,b1), (a2,b2)} contains
+    the spurious tuple (a1,b2). (The claim is for the empty FD list. Under an
+    FD such as ∅ → A, which forces A to be constant, the same split is
+    lossless.) -/
+theorem split_AB_not_lossless : ¬ LosslessDecomposition splitAB [] := by
+  intro h
+  have hiff := h.joinEqualsSource lossyWitnessAB (fun _ hfd => nomatch hfd) (tupleAB "a1" "b2")
+  have hjoin : InJoinOfProjections splitAB lossyWitnessAB (tupleAB "a1" "b2") := by
+    intro tgt htgt
+    simp [splitAB] at htgt
+    rcases htgt with rfl | rfl
+    · refine ⟨tupleAB "a1" "b1", by simp [lossyWitnessAB], ?_⟩
+      intro a ha; simp at ha; subst ha; simp [tupleAB]
+    · refine ⟨tupleAB "a2" "b2", by simp [lossyWitnessAB], ?_⟩
+      intro a ha; simp at ha; subst ha; simp [tupleAB]
+  obtain ⟨u, hu, hagree⟩ := hiff.mp hjoin
+  have hA := hagree "A" (by simp [splitAB, exampleAB])
+  have hB := hagree "B" (by simp [splitAB, exampleAB])
+  simp [lossyWitnessAB] at hu
+  rcases hu with rfl | rfl
+  · simp [tupleAB] at hB
+  · simp [tupleAB] at hA
+
+/-- The identity decomposition (a schema "split" into itself) is lossless. -/
+theorem identity_lossless (s : Schema) (fds : List (FunDep s))
+    (hwf : ∀ fd, fd ∈ fds → fd.WellFormed) :
+    LosslessDecomposition { source := s, targets := [s] } fds := by
+  refine ⟨hwf, fun r _ t => ⟨fun h => h s (List.mem_singleton.mpr rfl), fun h tgt htgt => ?_⟩⟩
+  rw [List.mem_singleton.mp htgt]
+  exact h
+
+/-- Heath's theorem, binary case. Splitting `s` into `t1` and `t2` is lossless
+    with respect to an FD X → Y when both targets stay inside `s`, together
+    cover `s`, both contain X, Y is inside `s`, and every attribute of `t1`
+    outside `t2` is in Y. -/
+theorem heath_lossless (s : Schema) (fd : FunDep s) (t1 t2 : Schema)
+    (h1 : ∀ a, a ∈ t1.attributes → a ∈ s.attributes)
+    (h2 : ∀ a, a ∈ t2.attributes → a ∈ s.attributes)
+    (hcover : ∀ a, a ∈ s.attributes → a ∈ t1.attributes ∨ a ∈ t2.attributes)
+    (hdet1 : ∀ a, a ∈ fd.determinant → a ∈ t1.attributes)
+    (hdet2 : ∀ a, a ∈ fd.determinant → a ∈ t2.attributes)
+    (hdepS : ∀ a, a ∈ fd.dependent → a ∈ s.attributes)
+    (hdep : ∀ a, a ∈ t1.attributes → a ∈ t2.attributes ∨ a ∈ fd.dependent) :
+    LosslessDecomposition { source := s, targets := [t1, t2] } [fd] := by
+  refine ⟨fun fd' hfd' => ?_, fun r hfds t => ⟨fun hjoin => ?_, fun hin tgt htgt => ?_⟩⟩
+  · rw [List.mem_singleton.mp hfd']
+    exact ⟨fun a ha => h1 a (hdet1 a ha), hdepS⟩
+  · obtain ⟨u1, hu1, ha1⟩ := hjoin t1 (by simp)
+    obtain ⟨u2, hu2, ha2⟩ := hjoin t2 (by simp)
+    have hfd := (hfds fd (by simp)).proof u1 u2 hu1 hu2
+      (fun a ha => (ha1 a (hdet1 a ha)).symm.trans (ha2 a (hdet2 a ha)))
+    refine ⟨u2, hu2, fun a ha => ?_⟩
+    rcases hcover a ha with hin1 | hin2
+    · rcases hdep a hin1 with hin2 | hinY
+      · exact ha2 a hin2
+      · exact (ha1 a hin1).trans (hfd a hinY)
+    · exact ha2 a hin2
+  · obtain ⟨u, hu, hagree⟩ := hin
+    simp at htgt
+    rcases htgt with rfl | rfl
+    · exact ⟨u, hu, fun a ha => hagree a (h1 a ha)⟩
+    · exact ⟨u, hu, fun a ha => hagree a (h2 a ha)⟩
 
 /-- Proof that a decomposition preserves all functional dependencies.
     Every FD X → Y in the original schema is preserved if X ∪ Y ⊆ Ri

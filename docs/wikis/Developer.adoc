@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Developer guide: working on the proofs
+
+_Staged 2026-12-08; not yet synchronised to the forge wiki, not BerryWiki-checked._
+
+* Lean: `cd normalizer/lean && lake build && lake build tests && ./.lake/build/bin/tests` (Lean 4.15.0). Use `#guard`, not bare `#eval`, for anything meant as a test.
+* Never write a literal `true` for losslessness; use `losslessNotEstablished` until a checker exists.
+* Idris2 0.7.0: add new proof modules to `verification/proofs/idris2/MANIFEST`. `idris2 --check` passes files with open holes, so rely on the gate script.
+* Idris2 binds lowercase names in types implicitly: qualify top-level constants (`BofigEntities.corefThreshold`).
+* Do not commit `.lake/`.

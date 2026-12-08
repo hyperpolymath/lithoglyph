@@ -155,7 +155,11 @@ jobs:
         run: |
           echo "=== Lean 4 Normalizer ==="
           lake build
-          echo "Lean build successful (tests run via #eval during build)"
+          # `lake build` alone builds only the library, not Tests.lean. Build
+          # the test target (its #guard lines fail the build) and run it (exits
+          # non-zero if verifyProofPure accepts a proof it cannot check).
+          lake build tests
+          ./.lake/build/bin/tests
 
   # The "ReScript Test Suites" job was removed here, not repaired.
   #

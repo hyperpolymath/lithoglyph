@@ -48,6 +48,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+      - name: Install the Zig version used by the FFI build
+        uses: goto-bus-stop/setup-zig@v2.2.1
+        with:
+          version: 0.15.2
+      - name: Install the bootstrap recipe runner
+        run: cargo install --locked just --version 1.36.0
       - name: Run E2E harness
         run: |
           if [ -f tests/e2e.sh ]; then

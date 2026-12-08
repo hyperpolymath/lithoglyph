@@ -64,7 +64,7 @@ MAINTENANCE-CHECKLIST.a2ml, or SOFTWARE-DEVELOPMENT-APPROACH.a2ml in the reposit
 
 | Banned              | Use Instead        |
 |---------------------|--------------------|
-| TypeScript          | ReScript           |
+| TypeScript          | AffineScript (UI port pending CI compiler and DOM bindings, see link:../lithoglyph/AFFINESCRIPT-PORT.adoc[port plan]) |
 | Node.js / npm / bun | Deno               |
 | Go                  | Rust               |
 | Python              | Julia / Rust       |

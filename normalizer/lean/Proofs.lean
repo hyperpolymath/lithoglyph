@@ -80,7 +80,7 @@ def createVerified3NFDecomposition
 
   let sourceStr := source.attributes.toString
   let targetStrs := targets.map (fun s => s.attributes.toString)
-  let proof := encodeNormalizationProof sourceStr targetStrs joinAttrs true
+  let proof := encodeNormalizationProof sourceStr targetStrs joinAttrs losslessNotEstablished
   let result := verifyProofPure proof
 
   return {
@@ -107,7 +107,7 @@ def createVerifiedBCNFDecomposition
 
   let sourceStr := source.attributes.toString
   let targetStrs := targets.map (fun s => s.attributes.toString)
-  let proof := encodeNormalizationProof sourceStr targetStrs joinAttrs true
+  let proof := encodeNormalizationProof sourceStr targetStrs joinAttrs losslessNotEstablished
   let result := verifyProofPure proof
 
   return {
@@ -184,7 +184,7 @@ def startVerifiedMigration
   -- Create proof for the transformation
   let sourceStr := transform.decomposition.source.attributes.toString
   let targetStrs := transform.decomposition.targets.map (fun s => s.attributes.toString)
-  let proof := encodeNormalizationProof sourceStr targetStrs transform.joinAttributes true
+  let proof := encodeNormalizationProof sourceStr targetStrs transform.joinAttributes losslessNotEstablished
   let result := verifyProofPure proof
 
   return {

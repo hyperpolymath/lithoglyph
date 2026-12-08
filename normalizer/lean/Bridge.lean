@@ -182,6 +182,9 @@ structure VerificationResult where
   valid : Bool
   /-- Error message if invalid -/
   error : Option String
+  /-- Bridge status. `errNotImplemented` means the proof was NOT CHECKED
+      (no checker exists), which is different from "checked and found wrong". -/
+  status : LgStatus := .errNotImplemented
   deriving Repr
 
 /-! # Proof Encoding -/
@@ -257,13 +260,41 @@ def encodeDenormalizationProof
 -- Note: These are declared but would require linking to liblith_bridge
 -- In production, this would use Lean's @[extern] attribute
 
-/-- Mock verification for pure Lean testing (no FFI) -/
+/-- The losslessness flag written into normalization proof payloads.
+    No code in this package establishes losslessness of a decomposition, so
+    the flag is `false` ("not established"). It was previously hard-coded
+    `true` at every call site. -/
+def losslessNotEstablished : Bool := false
+
+/-- Message returned for every proof that cannot be checked. -/
+def notCheckedMessage (proofType : String) : String :=
+  s!"NOT CHECKED: no proof checker is implemented for proof type '{proofType}'; " ++
+  "rejected (fail-closed)"
+
+/-- Pure-Lean proof verification. FAIL-CLOSED: there is no proof checker yet,
+    so this rejects every proof and says so in the returned status.
+
+    It previously returned `valid := true` for any non-empty byte string.
+    `verifyProofPure_rejects_all` proves that nothing is accepted; replace
+    that theorem, not just this body, when a real checker lands. -/
 def verifyProofPure (proof : Proof) : VerificationResult :=
-  -- For pure Lean testing, accept well-formed proofs
-  if proof.data.size > 0 then
-    { valid := true, error := none }
+  if proof.data.size == 0 then
+    { valid := false, error := some "Empty proof data", status := .errInvalidArgument }
   else
-    { valid := false, error := some "Empty proof data" }
+    { valid := false, error := some (notCheckedMessage proof.proofType),
+      status := .errNotImplemented }
+
+/-- Fail-closed guarantee: `verifyProofPure` accepts no proof whatsoever. -/
+theorem verifyProofPure_rejects_all (proof : Proof) :
+    (verifyProofPure proof).valid = false := by
+  unfold verifyProofPure
+  split <;> rfl
+
+/-- Every rejection carries an explanation. -/
+theorem verifyProofPure_always_explains (proof : Proof) :
+    (verifyProofPure proof).error.isSome = true := by
+  unfold verifyProofPure
+  split <;> rfl
 
 /-! # High-Level Proof API -/
 
@@ -279,7 +310,7 @@ def verifyNormalization
     (source : String)
     (targets : List String)
     (joinAttrs : List String) : IO VerificationResult := do
-  let proof := encodeNormalizationProof source targets joinAttrs true
+  let proof := encodeNormalizationProof source targets joinAttrs losslessNotEstablished
   return verifyProofPure proof
 
 /-- Verify a denormalization step -/
@@ -312,7 +343,7 @@ def createProofCarryingNormalization
     (source : String)
     (targets : List String)
     (joinAttrs : List String) : IO ProofCarryingNormalization := do
-  let proof := encodeNormalizationProof source targets joinAttrs true
+  let proof := encodeNormalizationProof source targets joinAttrs losslessNotEstablished
   let result := verifyProofPure proof
   return {
     source := source
