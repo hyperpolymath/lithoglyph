@@ -229,7 +229,7 @@ project/
 * TypeScript/JavaScript (AffineScript is the migration target. The UI port awaits the compiler in CI and DOM bindings. See link:lithoglyph/AFFINESCRIPT-PORT.adoc[port plan].)
 * CUE (use Guile/Nickel)
 * `Dockerfile` (use `Containerfile`)
-* npm, Bun, pnpm, yarn (use Deno)
+* Node.js, yarn (use Bun first; Deno, pnpm, npm as fallbacks)
 * Go (use Rust)
 
 == STATE.a2ml
