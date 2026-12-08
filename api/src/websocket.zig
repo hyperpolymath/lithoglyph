@@ -128,7 +128,7 @@ pub fn handleUpgrade(
 
 /// Compute WebSocket accept key from client key
 fn computeAcceptKey(allocator: std.mem.Allocator, key: []const u8) ![]const u8 {
-    const magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"; // hypatia: allow uuid/external -- RFC 6455 section 4.2.2 handshake GUID
 
     // Concatenate key + magic
     var combined = try allocator.alloc(u8, key.len + magic.len);

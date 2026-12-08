@@ -30,6 +30,6 @@ permissions:
 
 jobs:
   hypatia:
-    uses: hyperpolymath/standards/.github/workflows/hypatia-scan-reusable.yml@fcb566cfb8a86cea2d3666bf65a4f177a49b1313
+    uses: metadatastician/standards/.github/workflows/hypatia-scan-reusable.yml@909eb20094cc4d8dedd0c0932fa4ca799796a40d
     with:
       block-on-high: true

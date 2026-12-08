@@ -3,27 +3,13 @@
 # See: https://github.com/hyperpolymath/gv-clade-index
 #
 # Installed by `just init` from build/templates/CLADE.a2ml.in.
-# The identity below is DERIVED. The clade is NOT — a human must choose it.
+# The repository UUID is minted in the Chora registry.
 
 [identity]
-# THE UUID IS DERIVED, NOT ALLOCATED, NOT INVENTED. The registry spec
-# (gv-clade-index: docs/SPEC-clade-verisim-portal.adoc §Identity Model):
-#
-#     uuid = UUIDv5(namespace = URL, name = "github.com/<owner>/<name>")
-#
-# "The same repo always produces the same UUID without a lookup table." It is a
-# fact anyone can recompute and check — never copy one from another repo, and
-# never make one up. Recompute this one any time with:
-#
-#     uuidgen --sha1 --namespace @url --name "github.com/hyperpolymath/lithoglyph"
-#
-# Verify the method first by reproducing a known worked example:
-#     januskey -> e216170e-ff47-5a5c-bbdd-15e61c8190c8  # gitleaks:allow (public UUIDv5 example)
-#
-# The owner segment is part of the derived name, so it is part of the IDENTITY:
-# the same repo hosted under a different owner has a different uuid. Record the
-# owner that is TRUE TODAY, and re-derive if it ever moves.
-uuid = "5f00f3e6-08a2-52cc-b8da-7b2f9e5036d1"
+# worker/data/index.json at hyperpolymath/chora-registry@54816cfbcb97e9e2d27b4b20b755a98606334fb5
+# lists this repository under its former name, lithoglyphdb. Both GitHub names
+# resolve to repository ID 1276894969.
+uuid = "a43e4aa0-6ae4-8f4c-a23e-c6772e01a753"
 primary-forge = "github"
 primary-owner = "hyperpolymath"
 canonical-name = "lithoglyph"

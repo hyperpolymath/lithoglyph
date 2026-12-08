@@ -66,7 +66,8 @@ migration destination is AffineScript. The repository records this exception in
 
 ## Banned Languages
 
-- No yarn (use the runtime order above)
+- No TypeScript (use AffineScript)
+- No yarn (use Bun, tier 1; Deno, pnpm, npm are fallbacks)
 - No Go (use Rust)
 - No Python (use Julia or Rust)
 - No Nix (use Guix)

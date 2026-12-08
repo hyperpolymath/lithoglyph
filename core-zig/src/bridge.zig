@@ -90,11 +90,14 @@ pub const LgRenderOpts = extern struct {
 // Opaque Handles
 // ============================================================
 
-pub const LgDb = opaque {};
-pub const LgTxn = opaque {};
+// Clients receive only a pointer to this private identity byte.
+pub const LgDb = extern struct { token: u8 = 0 };
+// Clients receive only a pointer to this private identity byte.
+pub const LgTxn = extern struct { token: u8 = 0 };
 
 // Internal state structures
 const DbState = struct {
+    handle: LgDb = .{},
     allocator: std.mem.Allocator,
     storage: *blocks.BlockStorage,
 };
@@ -108,6 +111,7 @@ const PendingWrite = struct {
 };
 
 const TxnState = struct {
+    handle: LgTxn = .{},
     db: *DbState,
     mode: LgTxnMode,
     is_active: bool,
@@ -130,8 +134,10 @@ var gpa = std.heap.GeneralPurposeAllocator(.{}){};
 const global_allocator = gpa.allocator();
 
 // Active handles registry
-var db_registry = std.AutoHashMap(*DbState, void).init(global_allocator);
-var txn_registry = std.AutoHashMap(*TxnState, void).init(global_allocator);
+// Protect the registries and their state for the entire duration of each handle operation.
+var handle_mutex: std.Thread.Mutex = .{};
+var db_registry = std.AutoHashMap(*LgDb, *DbState).init(global_allocator);
+var txn_registry = std.AutoHashMap(*LgTxn, *TxnState).init(global_allocator);
 
 // ============================================================
 // Error Blob Creation
@@ -169,6 +175,8 @@ pub export fn lith_db_open(
     out_db: *?*LgDb,
     out_err: *LgBlob,
 ) LgStatus {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
     _ = opts_ptr;
     _ = opts_len;
 
@@ -199,18 +207,14 @@ pub export fn lith_db_open(
     };
 
     // Register handle
-    db_registry.put(db, {}) catch {
+    db_registry.put(&db.handle, db) catch {
         storage.deinit();
         global_allocator.destroy(db);
         out_err.* = createErrorBlob(.err_internal, "Failed to register database handle");
         return .err_internal;
     };
 
-    // SAFETY: db is a freshly-allocated *DbState from global_allocator.create() above,
-    // registered in db_registry. Cast to opaque *LgDb is safe because callers only
-    // pass it back through C ABI functions that cast it back to *DbState after
-    // validating the handle exists in db_registry.
-    out_db.* = @ptrCast(db);
+    out_db.* = &db.handle;
     out_err.* = LgBlob.empty();
     return .ok;
 }
@@ -220,30 +224,29 @@ pub export fn lith_db_open(
 /// @param db Database handle
 /// @return Status code
 pub export fn lith_db_close(db: ?*LgDb) LgStatus {
-    // SAFETY: db was originally a *DbState allocated by global_allocator.create()
-    // in lith_db_open, then cast to *LgDb. The orelse guards null. Alignment is
-    // guaranteed because DbState was heap-allocated with proper alignment by the GPA.
-    // The subsequent db_registry.contains() check validates the pointer is still live.
-    const state: *DbState = @ptrCast(@alignCast(db orelse return .err_invalid_argument));
-
-    if (!db_registry.contains(state)) {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = db orelse return .err_invalid_argument;
+    const state = db_registry.get(handle) orelse {
         return .err_invalid_argument;
-    }
+    };
 
     // Clean up any active transactions
-    var txn_iter = txn_registry.keyIterator();
-    while (txn_iter.next()) |txn| {
-        if (txn.*.db == state) {
-            _ = txn_registry.remove(txn.*);
-            global_allocator.destroy(txn.*);
-        }
+    while (true) {
+        var iter = txn_registry.valueIterator();
+        const pending = while (iter.next()) |entry| {
+            if (entry.*.db == state) break entry.*;
+        } else break;
+        _ = txn_registry.remove(&pending.handle);
+        pending.deinitPending();
+        global_allocator.destroy(pending);
     }
 
     // Close block storage
     state.storage.deinit();
 
     // Clean up database state
-    _ = db_registry.remove(state);
+    _ = db_registry.remove(&state.handle);
     global_allocator.destroy(state);
 
     return .ok;
@@ -266,19 +269,16 @@ pub export fn lith_txn_begin(
     out_txn: *?*LgTxn,
     out_err: *LgBlob,
 ) LgStatus {
-    // SAFETY: db was originally a *DbState from lith_db_open, cast to opaque *LgDb.
-    // The orelse guards null. Alignment is safe because DbState was heap-allocated
-    // by global_allocator.create() which respects @alignOf(DbState). The
-    // db_registry.contains() check below validates the pointer is still registered.
-    const state: *DbState = @ptrCast(@alignCast(db orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = db orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid database handle");
         return .err_invalid_argument;
-    }));
-
-    if (!db_registry.contains(state)) {
+    };
+    const state = db_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Database handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     // Create transaction state
     const txn = global_allocator.create(TxnState) catch {
@@ -295,17 +295,13 @@ pub export fn lith_txn_begin(
         .pending_deletes = .{},
     };
 
-    txn_registry.put(txn, {}) catch {
+    txn_registry.put(&txn.handle, txn) catch {
         global_allocator.destroy(txn);
         out_err.* = createErrorBlob(.err_internal, "Failed to register transaction");
         return .err_internal;
     };
 
-    // SAFETY: txn is a freshly-allocated *TxnState from global_allocator.create()
-    // above, registered in txn_registry. Cast to opaque *LgTxn is safe because
-    // callers only pass it back through C ABI functions that cast it back to
-    // *TxnState after validating the handle exists in txn_registry.
-    out_txn.* = @ptrCast(txn);
+    out_txn.* = &txn.handle;
     out_err.* = LgBlob.empty();
     return .ok;
 }
@@ -316,19 +312,16 @@ pub export fn lith_txn_begin(
 /// @param out_err Output parameter for error blob
 /// @return Status code
 pub export fn lith_txn_commit(txn: ?*LgTxn, out_err: *LgBlob) LgStatus {
-    // SAFETY: txn was originally a *TxnState from lith_txn_begin, cast to opaque
-    // *LgTxn. The orelse guards null. Alignment is safe because TxnState was
-    // heap-allocated by global_allocator.create(). The txn_registry.contains()
-    // check below validates the pointer is still a live, registered handle.
-    const state: *TxnState = @ptrCast(@alignCast(txn orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = txn orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid transaction handle");
         return .err_invalid_argument;
-    }));
-
-    if (!txn_registry.contains(state)) {
+    };
+    const state = txn_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Transaction handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     if (!state.is_active) {
         out_err.* = createErrorBlob(.err_txn_already_committed, "Transaction already committed");
@@ -379,7 +372,7 @@ pub export fn lith_txn_commit(txn: ?*LgTxn, out_err: *LgBlob) LgStatus {
     // Clean up transaction
     state.deinitPending();
     state.is_active = false;
-    _ = txn_registry.remove(state);
+    _ = txn_registry.remove(&state.handle);
     global_allocator.destroy(state);
 
     out_err.* = LgBlob.empty();
@@ -391,22 +384,19 @@ pub export fn lith_txn_commit(txn: ?*LgTxn, out_err: *LgBlob) LgStatus {
 /// @param txn Transaction handle
 /// @return Status code
 pub export fn lith_txn_abort(txn: ?*LgTxn) LgStatus {
-    // SAFETY: txn was originally a *TxnState from lith_txn_begin, cast to opaque
-    // *LgTxn. The orelse guards null. Alignment is safe because TxnState was
-    // heap-allocated by global_allocator.create(). The txn_registry.contains()
-    // check below validates the pointer is still a live, registered handle.
-    const state: *TxnState = @ptrCast(@alignCast(txn orelse return .err_invalid_argument));
-
-    if (!txn_registry.contains(state)) {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = txn orelse return .err_invalid_argument;
+    const state = txn_registry.get(handle) orelse {
         return .err_invalid_argument;
-    }
+    };
 
     // Discard all buffered operations (nothing was written to disk)
     state.deinitPending();
     state.is_active = false;
 
     // Clean up transaction
-    _ = txn_registry.remove(state);
+    _ = txn_registry.remove(&state.handle);
     global_allocator.destroy(state);
 
     return .ok;
@@ -428,17 +418,14 @@ pub export fn lith_apply(
     op_ptr: [*]const u8,
     op_len: usize,
 ) LgResult {
-    // SAFETY: txn was originally a *TxnState from lith_txn_begin, cast to opaque
-    // *LgTxn. The orelse guards null. Alignment is safe because TxnState was
-    // heap-allocated by global_allocator.create(). The txn_registry.contains()
-    // check below validates the pointer is still a live, registered handle.
-    const state: *TxnState = @ptrCast(@alignCast(txn orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = txn orelse {
         return LgResult.err(.err_invalid_argument, createErrorBlob(.err_invalid_argument, "Invalid transaction"));
-    }));
-
-    if (!txn_registry.contains(state)) {
+    };
+    const state = txn_registry.get(handle) orelse {
         return LgResult.err(.err_invalid_argument, createErrorBlob(.err_invalid_argument, "Transaction not registered"));
-    }
+    };
 
     if (!state.is_active) {
         return LgResult.err(.err_txn_not_active, createErrorBlob(.err_txn_not_active, "Transaction not active"));
@@ -510,14 +497,16 @@ pub export fn lith_update_block(
     data_len: usize,
     out_err: *LgBlob,
 ) LgStatus {
-    // SAFETY: txn was originally a *TxnState from lith_txn_begin, cast to opaque
-    // *LgTxn. The orelse guards null. Alignment is safe because TxnState was
-    // heap-allocated by global_allocator.create(). State validity is checked
-    // immediately after via is_active and mode fields.
-    const state: *TxnState = @ptrCast(@alignCast(txn orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = txn orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid transaction");
         return .err_invalid_argument;
-    }));
+    };
+    const state = txn_registry.get(handle) orelse {
+        out_err.* = createErrorBlob(.err_invalid_argument, "Invalid transaction");
+        return .err_invalid_argument;
+    };
 
     if (!state.is_active or state.mode != .read_write) {
         out_err.* = createErrorBlob(.err_txn_not_active, "Transaction not active or read-only");
@@ -569,14 +558,16 @@ pub export fn lith_delete_block(
     block_id: u64,
     out_err: *LgBlob,
 ) LgStatus {
-    // SAFETY: txn was originally a *TxnState from lith_txn_begin, cast to opaque
-    // *LgTxn. The orelse guards null. Alignment is safe because TxnState was
-    // heap-allocated by global_allocator.create(). State validity is checked
-    // immediately after via is_active and mode fields.
-    const state: *TxnState = @ptrCast(@alignCast(txn orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = txn orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid transaction");
         return .err_invalid_argument;
-    }));
+    };
+    const state = txn_registry.get(handle) orelse {
+        out_err.* = createErrorBlob(.err_invalid_argument, "Invalid transaction");
+        return .err_invalid_argument;
+    };
 
     if (!state.is_active or state.mode != .read_write) {
         out_err.* = createErrorBlob(.err_txn_not_active, "Transaction not active or read-only");
@@ -600,19 +591,16 @@ pub export fn lith_read_blocks(
     out_data: *LgBlob,
     out_err: *LgBlob,
 ) LgStatus {
-    // SAFETY: db was originally a *DbState from lith_db_open, cast to opaque *LgDb.
-    // The orelse guards null. Alignment is safe because DbState was heap-allocated
-    // by global_allocator.create(). The db_registry.contains() check below validates
-    // the pointer is still a live, registered handle.
-    const state: *DbState = @ptrCast(@alignCast(db orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = db orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid database handle");
         return .err_invalid_argument;
-    }));
-
-    if (!db_registry.contains(state)) {
+    };
+    const state = db_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Database handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     // Build JSON array by scanning all blocks
     var result: std.ArrayList(u8) = .{};
@@ -705,21 +693,18 @@ pub export fn lith_render_block(
     out_text: *LgBlob,
     out_err: *LgBlob,
 ) LgStatus {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
     _ = opts;
 
-    // SAFETY: db was originally a *DbState from lith_db_open, cast to opaque *LgDb.
-    // The orelse guards null. Alignment is safe because DbState was heap-allocated
-    // by global_allocator.create(). The db_registry.contains() check below validates
-    // the pointer is still a live, registered handle.
-    const state: *DbState = @ptrCast(@alignCast(db orelse {
+    const handle = db orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid database handle");
         return .err_invalid_argument;
-    }));
-
-    if (!db_registry.contains(state)) {
+    };
+    const state = db_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Database handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     // Read block from storage
     const block = state.storage.readBlock(block_id) catch |err| {
@@ -773,21 +758,18 @@ pub export fn lith_render_journal(
     out_text: *LgBlob,
     out_err: *LgBlob,
 ) LgStatus {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
     _ = opts;
 
-    // SAFETY: db was originally a *DbState from lith_db_open, cast to opaque *LgDb.
-    // The orelse guards null. Alignment is safe because DbState was heap-allocated
-    // by global_allocator.create(). The db_registry.contains() check below validates
-    // the pointer is still a live, registered handle.
-    const state: *DbState = @ptrCast(@alignCast(db orelse {
+    const handle = db orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid database handle");
         return .err_invalid_argument;
-    }));
-
-    if (!db_registry.contains(state)) {
+    };
+    const state = db_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Database handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     // Format journal info as JSON
     var buf: [512]u8 = undefined;
@@ -823,19 +805,16 @@ pub export fn lith_introspect_schema(
     out_schema: *LgBlob,
     out_err: *LgBlob,
 ) LgStatus {
-    // SAFETY: db was originally a *DbState from lith_db_open, cast to opaque *LgDb.
-    // The orelse guards null. Alignment is safe because DbState was heap-allocated
-    // by global_allocator.create(). The db_registry.contains() check below validates
-    // the pointer is still a live, registered handle.
-    const state: *DbState = @ptrCast(@alignCast(db orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = db orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid database handle");
         return .err_invalid_argument;
-    }));
-
-    if (!db_registry.contains(state)) {
+    };
+    const state = db_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Database handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     // Format schema as JSON
     var buf: [512]u8 = undefined;
@@ -870,19 +849,16 @@ pub export fn lith_introspect_constraints(
     out_constraints: *LgBlob,
     out_err: *LgBlob,
 ) LgStatus {
-    // SAFETY: db was originally a *DbState from lith_db_open, cast to opaque *LgDb.
-    // The orelse guards null. Alignment is safe because DbState was heap-allocated
-    // by global_allocator.create(). The db_registry.contains() check below validates
-    // the pointer is still a live, registered handle.
-    const state: *DbState = @ptrCast(@alignCast(db orelse {
+    handle_mutex.lock();
+    defer handle_mutex.unlock();
+    const handle = db orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Invalid database handle");
         return .err_invalid_argument;
-    }));
-
-    if (!db_registry.contains(state)) {
+    };
+    _ = db_registry.get(handle) orelse {
         out_err.* = createErrorBlob(.err_invalid_argument, "Database handle not registered");
         return .err_invalid_argument;
-    }
+    };
 
     // Generate constraint introspection (placeholder - no constraints yet)
     const constraint_json = "{\"constraints\":[],\"functional_dependencies\":[]}";
