@@ -69,8 +69,10 @@ svalinn (TLS) → lith-http (Elixir :4000) → BEAM NIFs → core-zig (C ABI) �
 - **Nickel** — Configuration
 
 ### BANNED
-- TypeScript, ReScript, Python, Go, Java, Node.js, yarn
-- JS runtime/package manager: Bun first; Deno, pnpm, npm as fallbacks
+- New TypeScript application code, ReScript, Python, Go, Java, yarn
+
+### JavaScript runtimes
+Bun is the default. Deno, pnpm and npm are fallbacks in that order. The npm fallback can use Node.js.
 
 ## Build Commands
 

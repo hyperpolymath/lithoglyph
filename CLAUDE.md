@@ -53,7 +53,7 @@ The descriptive family (working name *descriptiles*) describes what-is; the **co
 - **Before you invent, rename, or consolidate anything: STOP and check the map + IS-NOT.**
 
 ## Estate language policy (overridable per-repo via AGENTIC)
-Deny: **Nix, Node.js, yarn, TypeScript, Python, Go, AGPL**. (Guix, not Nix. JS: Bun first; Deno, pnpm, npm as fallbacks.)
+Deny: **Nix, yarn, new TypeScript application code, Python, Go, AGPL**. Use Guix. JavaScript runtimes are Bun, Deno, pnpm and npm in preference order. Node.js is permitted for the npm fallback.
 
 ---
 

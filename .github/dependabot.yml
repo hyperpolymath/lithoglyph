@@ -50,7 +50,7 @@ updates:
     schedule:
       interval: "weekly"
 
-  # Bun (bun.lock): in the js-locks group, so one PR moves package.json and bun.lock together (no npm entry: no npm lockfile here)
+  # Bun owns the primary lock. Regenerate the Deno and pnpm compatibility locks with js-runtimes regen.
   - package-ecosystem: "bun"
     directory: "/"
     multi-ecosystem-group: "js-locks"
