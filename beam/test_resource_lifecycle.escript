@@ -21,7 +21,21 @@ main([Ebin, ModeEncoding]) when ModeEncoding =:= "atom"; ModeEncoding =:= "binar
         {ok, Pending} = lith_nif:txn_begin(Db, Mode(read_write)),
         ok = success(lith_nif:db_close(Db)),
         {error, invalid_handle} = lith_nif:txn_commit(Pending),
-        ok = success(lith_nif:db_close(Db))
+        ok = success(lith_nif:db_close(Db)),
+        Parent = self(),
+        {Owner, Monitor} = spawn_monitor(fun() ->
+            {ok, Transient} = lith_nif:db_open(list_to_binary(filename:join(Dir, "retained.lith"))),
+            {ok, Retained} = lith_nif:txn_begin(Transient, Mode(read_write)),
+            Parent ! {self(), Retained}
+        end),
+        receive
+            {Owner, RetainedTxn} ->
+                receive {'DOWN', Monitor, process, Owner, normal} -> ok after 5000 -> error(owner_exit_timeout) end,
+                erlang:garbage_collect(),
+                ok = success(lith_nif:txn_abort(RetainedTxn));
+            {'DOWN', Monitor, process, Owner, Reason} -> error({owner_exit, Reason})
+        after 5000 -> error(transaction_transfer_timeout)
+        end
     after
         file:del_dir_r(Dir)
     end;
