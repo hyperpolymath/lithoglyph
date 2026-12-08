@@ -153,7 +153,7 @@ just build-all # everything in dependency order
 ### Key Design Patterns
 - **Bridge delegation**: `ffi/zig/` → `core-zig/` (never reverse)
 - **ABI-first**: Idris2 proofs define the interface contract, Zig implements it
-- **Proof-verified schemas**: Lean 4 normalizer proves schema correctness
+- **Proof-carrying schemas (goal, not yet true)**: the Lean 4 normalizer has theorems about FD and lossless-decomposition definitions only; it is not verified and `verifyProofPure` rejects every proof (see `docs/status/PROOF-STATUS.adoc`)
 - **Narrative provenance**: Every mutation has a story — who, what, when, why
 - **WAL-first writes**: All mutations go through Write-Ahead Log before blocks
 

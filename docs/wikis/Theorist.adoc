@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Theorist notes: what is actually proved
+
+_Staged 2026-12-08; not yet synchronised to the forge wiki, not BerryWiki-checked._
+
+Lean 4, `normalizer/lean/FunDep.lean` (no `sorry`; axioms `propext`, `Classical.choice`):
+
+* `FDHolds fd r`: any two tuples *in r* agreeing on the determinant agree on the dependent. Holds vacuously on the empty relation; can differ between relations.
+* `LosslessDecomposition d fds`: FDs well-formed over the source schema, and for every `r` satisfying them a tuple is in the join of the projections iff it is in `r`.
+* `split_AB_not_lossless`: R(A,B) into R1(A), R2(B) is not lossless under the empty FD list.
+* `heath_lossless`: the binary Heath case.
+
+Idris2, `src/Lith/BofigEntities.idr`: `mergeUnmergeIdentity` (unmerge after merge returns the original list, under disjointness).
+
+Open: general (n-ary) lossless join, any link from these definitions to the running normaliser, and Agda/Rocq rechecks. No theorem here carries a PWG grade.
