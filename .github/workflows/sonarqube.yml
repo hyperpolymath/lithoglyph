@@ -3,11 +3,7 @@
 # This workflow is managed by gh actions-lock.
 # This workflow is managed by gh actions-lock.
 # This workflow is managed by gh actions-lock.
-# SonarQube Cloud (SonarCloud) static analysis. Analysis scope + exclusions live
-# in sonar-project.properties. Requires the SONAR_TOKEN repository secret
-# (Settings -> Secrets and variables -> Actions) and a SonarCloud project:
-# https://sonarcloud.io/project/overview?id=hyperpolymath_lithoglyph
-# Mirrors the boj-server arrangement.
+# Use the configured scanner or verify the SonarQube Cloud GitHub App's analysis.
 name: SonarQube
 on:
   push:
@@ -20,17 +16,42 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+  checks: read
 jobs:
   sonarqube:
     name: SonarQube
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      HAS_SCANNER_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
     steps:
       - name: Checkout
+        if: env.HAS_SCANNER_TOKEN == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # full history for accurate new-code detection
       - name: SonarQube Scan
+        if: env.HAS_SCANNER_TOKEN == 'true'
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          args: -Dsonar.qualitygate.wait=true
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      - name: Verify the SonarCloud GitHub App quality gate
+        if: env.HAS_SCANNER_TOKEN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANALYSIS_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/commits/$ANALYSIS_SHA/check-runs"
+          for attempt in {1..60}; do
+            verdict=$(gh api --method GET "$endpoint" -f check_name='SonarCloud Code Analysis' -f app_id=12526 \
+              --jq '.check_runs | max_by(.id) | .conclusion // "pending"')
+            case "$verdict" in
+              success) echo "SonarCloud passed for $ANALYSIS_SHA"; exit 0 ;;
+              pending) sleep 10 ;;
+              *) echo "::error::SonarCloud reported $verdict for $ANALYSIS_SHA"; exit 1 ;;
+            esac
+          done
+          echo "::error::No completed SonarCloud analysis for $ANALYSIS_SHA"
+          exit 1
