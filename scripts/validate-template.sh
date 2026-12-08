@@ -169,8 +169,7 @@ REQUIRED_WORKFLOWS=(
     "security-policy.yml"
     "wellknown-enforcement.yml"
     "workflow-linter.yml"
-    "npm-bun-blocker.yml"
-    "ts-blocker.yml"
+    "runtime-policy.yml"
     "secret-scanner.yml"
 )
 
