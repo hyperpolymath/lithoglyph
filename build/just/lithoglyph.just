@@ -48,8 +48,10 @@ test-forth:
     @echo "=== Forth Block Tests ==="
     cd core-forth/test && gforth test-blocks.fs -e bye
 
-# Run C FFI integration tests (requires build-zig first)
-test-ffi: build-zig
+# Run C FFI integration tests. Depends on build-ffi-tests as well as build-zig:
+# without it a clean checkout has no ./test-ffi-integration binary and `just
+# test` exits 127.
+test-ffi: build-zig build-ffi-tests
     @echo "=== C FFI Integration Tests ==="
     cd core-zig && LD_LIBRARY_PATH=zig-out/lib ./test-ffi-integration
 
@@ -119,8 +121,15 @@ test-e2e:
     @echo "    tests/e2e has no test modules. See AFFINESCRIPT-PORT.adoc"
     @exit 1
 
+# Build the Lean normaliser (definitions + theorems) and run its test
+# executable. Tests.lean's #guard lines fail the build; the executable exits
+# non-zero if verifyProofPure accepts a proof it cannot check (fail-closed).
+test-lean:
+    @echo "=== Lean Normaliser: build + tests ==="
+    cd normalizer/lean && lake build && lake build tests && ./.lake/build/bin/tests
+
 # Run all core tests (no server required). These are the suites that are real.
-test: test-zig test-forth test-ffi
+test: test-zig test-forth test-ffi test-lean
 
 # `test-all` used to chain test-property and test-fuzz-quick, which made it look
 # broader than `test` while adding nothing but two empty suites. Until the

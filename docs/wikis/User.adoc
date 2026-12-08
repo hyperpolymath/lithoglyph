@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= User guide: what the proofs mean for you
+
+_Staged 2026-12-08; not yet synchronised to the forge wiki, not BerryWiki-checked._
+
+* Lithoglyph's normaliser *suggests* schema changes. It does not yet prove them safe.
+* Any "proof" attached to a normalisation step is currently rejected, on purpose: the checker refuses what it cannot check rather than saying yes.
+* Treat a proposed decomposition as advice and keep your own backup before applying it.

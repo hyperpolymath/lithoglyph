@@ -61,10 +61,12 @@ text ran together: *runtime* is Bun (where `.ts` runs at all, Bun runs it), whil
 the *language* target is AffineScript. TypeScript is permitted only where
 AffineScript cannot reach — the same narrow, transitional carve-out JavaScript
 holds for MCP protocol glue and runtime APIs. ReScript remains banned; its
-migration destination is AffineScript.
+migration destination is AffineScript. The repository records this exception in
+`.machine_readable/descriptiles/AGENTIC.a2ml`.
 
 ## Banned Languages
 
+- No yarn (use the runtime order above)
 - No Go (use Rust)
 - No Python (use Julia or Rust)
 - No Nix (use Guix)

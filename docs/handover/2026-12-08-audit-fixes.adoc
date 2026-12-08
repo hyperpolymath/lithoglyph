@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Handover — audit fixes, 2026-12-08
+:toc: preamble
+
+State of the five audit items at pause. Work resumes the following week.
+Everything below marked *tested* was run in a cloud container on 2026-12-07/08
+(Lean 4.15.0, Idris2 0.7.0, just 1.43.0); *read* means inspected only.
+
+== What landed (hyperpolymath/lithoglyph#80, with #81 merged into its branch)
+
+[cols="1,3,1"]
+|===
+| Item | Change | Evidence
+
+| 1. `FDHolds` ignored its relation
+| `normalizer/lean/FunDep.lean`: quantifies over tuples that are members of `r`. Theorems `fdHolds_empty`, `fdHolds_singleton`, `not_fdHolds_violatingAB`, `fdHolds_depends_on_relation`.
+| tested (`lake build`)
+
+| 2. `LosslessDecomposition` was vacuous
+| Redefined as: join of projections equals `r` for every `r` satisfying well-formed FDs. Theorems `split_AB_not_lossless` (empty FD list), `identity_lossless`, `heath_lossless` (binary case).
+| tested (`lake build`; axioms: `propext`, `Classical.choice` only)
+
+| 3. `verifyProofPure` accepted anything
+| `normalizer/lean/Bridge.lean`: fails closed, always `valid := false` with a status saying why. One-byte proof rejected by `#guard` and by the `tests` executable.
+| tested (exe exit 0; mutation run exits 1)
+
+| 4. `?mergeUnmergeStep` hole
+| `src/Lith/BofigEntities.idr`: `mergeUnmergeIdentity` proved, no holes, no `believe_me`. Gated in `verification/proofs/idris2/MANIFEST`; the gate now also fails on open holes.
+| tested (`just proof-check-idris2`)
+
+| 5. Ten template stubs in `verification/proofs/`
+| Not touched. Owner ruling: replace with real proofs. Not started.
+| read
+|===
+
+Golden path `just test && just quality`: exit 0 on the branch (tested). Note
+`fmt-check` and `lint` are placeholders, so "quality" proves little.
+
+== What is NOT true — do not claim it
+
+* The Lean normaliser is *not verified*. It has theorems about FD and
+  decomposition definitions; nothing connects them to the Factor normaliser
+  or to any real proof checker. `verifyProofPure` checks nothing and rejects
+  everything.
+* These files still call the normaliser verified and were not corrected here:
+  `SECURITY.adoc:228`, `docs/lithoglyph/WHITEPAPER.adoc:454`, `docs/lithoglyph/ROADMAP.adoc:164`, `CHANGELOG.adoc:217`,
+  `spec/self-normalizing.adoc:341` (line numbers as of #80).
+* Most lines of `normalizer/lean/Tests.lean` are bare `#eval`, not assertions.
+* `lithoglyph.ipkg` lists modules that do not exist; it does not build on main.
+
+== CI on #80 — five failures, all present on main too
+
+. `scan / gitleaks`, `rust-secrets`, `shell-secrets`: invalid lockfile pin for
+  `actions/checkout`; *no secret scan has actually run*.
+. `SonarQube`: not authorised / organisation not found.
+. `E2E — template smoke`: `just` not installed on the runner.
+
+These are workflow upkeep and were left for a cheaper-model session.
+
+== Owner actions
+
+. Fix the three CI causes above, or decide which checks are required.
+. Merge #80 by hand (auto-merge was switched off on 2026-12-08).
+. Confirm scope for item 5 before it starts: the five `idris2/ABI` stubs
+  should be rewritten against the real `lith_*` exports in
+  `core-zig/src/bridge.zig`; trope-checker removed its copies of the same
+  stubs under its ADR 0005 D5.
+
+== Not done in this handover, and why
+
+* No `lithoglyph_chora.deed` exists; status still lives in retired `.a2ml`
+  files under `.machine_readable/`. Those were not edited and no deed was
+  hand-written (conversion is kyX's job).
+* No BerryWiki check exists in this repo and the `.wiki` repo is not
+  attached. The four wiki pages are staged under `docs/wikis/`, unchecked.

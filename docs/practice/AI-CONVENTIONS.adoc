@@ -64,8 +64,9 @@ MAINTENANCE-CHECKLIST.a2ml, or SOFTWARE-DEVELOPMENT-APPROACH.a2ml in the reposit
 
 | Banned              | Use Instead        |
 |---------------------|--------------------|
-| TypeScript          | AffineScript (only where AffineScript cannot reach) |
 | ReScript            | AffineScript       |
+| TypeScript for new application code | AffineScript (UI port pending CI compiler and DOM bindings, see link:../lithoglyph/AFFINESCRIPT-PORT.adoc[port plan]) |
+| yarn      | Bun (tier 1); Deno, pnpm, npm as fallbacks |
 | Nix                 | Guix               |
 | Go                  | Rust               |
 | Python              | Julia / Rust       |
