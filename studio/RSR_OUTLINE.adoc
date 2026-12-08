@@ -166,7 +166,7 @@ project/
 === Prohibited
 
 * Python outside `salt/` directory
-* TypeScript/JavaScript (use AffineScript)
+* TypeScript/JavaScript (AffineScript is the migration target. The UI port awaits the compiler in CI and DOM bindings. See link:../docs/lithoglyph/AFFINESCRIPT-PORT.adoc[port plan].)
 * CUE (use Guile/Nickel)
 * `Dockerfile` (use `Containerfile`)
 
