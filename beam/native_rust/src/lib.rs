@@ -71,7 +71,7 @@ enum LithStatus {
 
 impl LithStatus {
     /// Convert a raw C int status code to an LithStatus enum variant.
-    fn from_raw(code: i32) -> Self {
+    fn from_status_code(code: i32) -> Self {
         match code {
             0 => Self::Ok,
             1 => Self::ErrInternal,
@@ -90,7 +90,7 @@ impl LithStatus {
     }
 
     /// Convert an LithStatus to a Rustler atom for BEAM error tuples.
-    fn to_atom(&self) -> rustler::Atom {
+    fn to_atom(self) -> rustler::Atom {
         match self {
             Self::Ok => atoms::ok(),
             Self::ErrInternal => atoms::internal_error(),
@@ -227,18 +227,24 @@ fn free_blob_if_nonnull(blob: &mut LgBlob) {
 }
 
 /// Helper: copy an LgBlob's data into a Vec<u8>, then free the blob.
-fn blob_to_vec_and_free(blob: &mut LgBlob) -> Vec<u8> {
-    if blob.ptr.is_null() || blob.len == 0 {
-        free_blob_if_nonnull(blob);
-        return Vec::new();
+fn blob_to_vec_and_free(blob: &mut LgBlob) -> Result<Vec<u8>, rustler::Atom> {
+    if blob.ptr.is_null() {
+        return if blob.len == 0 { Ok(Vec::new()) } else { Err(atoms::internal_error()) };
     }
-
-    // SAFETY: blob.ptr is non-null and blob.len > 0 (checked above). The bridge
-    // guarantees the pointer is valid for blob.len bytes until lith_blob_free() is
-    // called. We copy the data before freeing, so no use-after-free.
-    let data = unsafe { std::slice::from_raw_parts(blob.ptr, blob.len) }.to_vec();
+    let mut data = Vec::new();
+    let result = data.try_reserve_exact(blob.len);
+    if result.is_ok() && blob.len != 0 {
+        // SAFETY: this private helper only consumes successful bridge outputs.
+        // The bridge owns blob.len initialized bytes until lith_blob_free.
+        // The reservation checks the Rust allocation bound and gives an
+        // independent destination. Publish the length after initializing it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(blob.ptr, data.as_mut_ptr(), blob.len);
+            data.set_len(blob.len);
+        }
+    }
     free_blob_if_nonnull(blob);
-    data
+    result.map(|()| data).map_err(|_| atoms::internal_error())
 }
 
 // ============================================================
@@ -255,10 +261,9 @@ struct DbHandle {
     path: String,
 }
 
-// SAFETY: LithDb is an opaque handle from the C bridge. The bridge implementation
-// (ffi/zig/src/bridge.zig) uses thread-local state and global locks internally.
-// We additionally protect the raw pointer with a Mutex to prevent concurrent
-// access from multiple BEAM scheduler threads at the NIF level.
+// SAFETY: the handle is only used under this resource's lock, and the core
+// serializes operations on its handle registries. No Rust reference to the
+// pointee crosses the FFI boundary.
 unsafe impl Send for DbHandle {}
 unsafe impl Sync for DbHandle {}
 
@@ -275,6 +280,28 @@ struct TxnHandle {
 unsafe impl Send for TxnHandle {}
 unsafe impl Sync for TxnHandle {}
 
+impl Drop for DbHandle {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.lith.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: this is the last owner. Explicit close clears the same slot.
+            unsafe { lith_db_close(ptr) };
+        }
+    }
+}
+
+impl Drop for TxnHandle {
+    fn drop(&mut self) {
+        let parent = self.db.lith.lock().unwrap_or_else(|e| e.into_inner());
+        if parent.is_some() {
+            if let Some(ptr) = self.lith_txn.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                // SAFETY: the parent remains open under its lock. This is the
+                // last resource owner, and commit/abort clear the slot.
+                unsafe { lith_txn_abort(ptr) };
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TxnMode {
     ReadOnly,
@@ -282,7 +309,7 @@ enum TxnMode {
 }
 
 impl TxnMode {
-    fn to_lg_mode(&self) -> LgTxnMode {
+    fn to_lg_mode(self) -> LgTxnMode {
         match self {
             TxnMode::ReadOnly => LgTxnMode::ReadOnly,
             TxnMode::ReadWrite => LgTxnMode::ReadWrite,
@@ -338,7 +365,7 @@ fn db_open(path: String) -> Result<ResourceArc<DbHandle>, rustler::Atom> {
     // Free error blob regardless of outcome
     free_blob_if_nonnull(&mut out_err);
 
-    let status = LithStatus::from_raw(status_code);
+    let status = LithStatus::from_status_code(status_code);
     if status != LithStatus::Ok || out_db.is_null() {
         return Err(atoms::init_failed());
     }
@@ -363,7 +390,7 @@ fn db_close(db: ResourceArc<DbHandle>) -> Result<rustler::Atom, rustler::Atom> {
             // has not been closed yet (we take() it from the Option to ensure
             // single-close semantics). The pointer is valid for lith_db_close.
             let status_code = unsafe { lith_db_close(lith_ptr) };
-            let status = LithStatus::from_raw(status_code);
+            let status = LithStatus::from_status_code(status_code);
             if status != LithStatus::Ok {
                 return Err(status.to_atom());
             }
@@ -390,7 +417,7 @@ fn txn_begin(
     };
 
     let guard = db.lith.lock().map_err(|_| atoms::internal_error())?;
-    let lith_ptr = guard.ok_or_else(|| atoms::invalid_handle())?;
+    let lith_ptr = guard.ok_or_else(atoms::invalid_handle)?;
 
     let mut out_txn: *mut LithTxn = ptr::null_mut();
     let mut out_err = LgBlob::default();
@@ -410,7 +437,7 @@ fn txn_begin(
     // Free error blob regardless of outcome
     free_blob_if_nonnull(&mut out_err);
 
-    let status = LithStatus::from_raw(status_code);
+    let status = LithStatus::from_status_code(status_code);
     if status != LithStatus::Ok || out_txn.is_null() {
         return Err(status.to_atom());
     }
@@ -433,24 +460,29 @@ fn txn_begin(
 /// Returns :ok | {:error, reason}
 #[rustler::nif]
 fn txn_commit(txn: ResourceArc<TxnHandle>) -> Result<rustler::Atom, rustler::Atom> {
+    let parent = txn.db.lith.lock().map_err(|_| atoms::internal_error())?;
+    if parent.is_none() {
+        return Err(atoms::invalid_handle());
+    }
     let mut guard = txn.lith_txn.lock().map_err(|_| atoms::internal_error())?;
 
-    match guard.take() {
+    match *guard {
         Some(txn_ptr) => {
             let mut out_err = LgBlob::default();
 
             // SAFETY: txn_ptr was obtained from a successful lith_txn_begin call
-            // and has not been committed or aborted yet (we take() it from the
-            // Option to ensure single-use semantics). out_err is a valid mutable
+            // and is live while the parent and transaction locks are held. The
+            // out_err argument is a valid mutable
             // pointer to a stack-allocated LgBlob.
             let status_code = unsafe { lith_txn_commit(txn_ptr, &mut out_err) };
 
             free_blob_if_nonnull(&mut out_err);
 
-            let status = LithStatus::from_raw(status_code);
+            let status = LithStatus::from_status_code(status_code);
             if status != LithStatus::Ok {
                 return Err(status.to_atom());
             }
+            *guard = None;
             Ok(atoms::ok())
         }
         None => {
@@ -464,19 +496,24 @@ fn txn_commit(txn: ResourceArc<TxnHandle>) -> Result<rustler::Atom, rustler::Ato
 /// Returns :ok | {:error, reason}
 #[rustler::nif]
 fn txn_abort(txn: ResourceArc<TxnHandle>) -> Result<rustler::Atom, rustler::Atom> {
+    let parent = txn.db.lith.lock().map_err(|_| atoms::internal_error())?;
+    if parent.is_none() {
+        return Err(atoms::invalid_handle());
+    }
     let mut guard = txn.lith_txn.lock().map_err(|_| atoms::internal_error())?;
 
-    match guard.take() {
+    match *guard {
         Some(txn_ptr) => {
             // SAFETY: txn_ptr was obtained from a successful lith_txn_begin call
-            // and has not been committed or aborted yet (we take() it from the
-            // Option). The pointer is valid for lith_txn_abort.
+            // and is live while the parent and transaction locks are held. The
+            // slot is cleared on success.
             let status_code = unsafe { lith_txn_abort(txn_ptr) };
 
-            let status = LithStatus::from_raw(status_code);
+            let status = LithStatus::from_status_code(status_code);
             if status != LithStatus::Ok {
                 return Err(status.to_atom());
             }
+            *guard = None;
             Ok(atoms::ok())
         }
         None => {
@@ -500,6 +537,13 @@ fn apply_op<'a>(env: Env<'a>, txn: ResourceArc<TxnHandle>, op_cbor: rustler::Bin
         return (atoms::error(), atoms::invalid_argument()).encode(env);
     }
 
+    let parent = match txn.db.lith.lock() {
+        Ok(guard) => guard,
+        Err(_) => return (atoms::error(), atoms::internal_error()).encode(env),
+    };
+    if parent.is_none() {
+        return (atoms::error(), atoms::invalid_handle()).encode(env);
+    }
     let guard = match txn.lith_txn.lock() {
         Ok(g) => g,
         Err(_) => return (atoms::error(), atoms::internal_error()).encode(env),
@@ -515,7 +559,7 @@ fn apply_op<'a>(env: Env<'a>, txn: ResourceArc<TxnHandle>, op_cbor: rustler::Bin
     // provides a valid byte slice for the duration of the call.
     let mut result = unsafe { lith_apply(txn_ptr, op_cbor.as_ref().as_ptr(), op_cbor.len()) };
 
-    let status = LithStatus::from_raw(result.status);
+    let status = LithStatus::from_status_code(result.status);
     if status != LithStatus::Ok {
         free_blob_if_nonnull(&mut result.error_blob);
         free_blob_if_nonnull(&mut result.data);
@@ -523,24 +567,14 @@ fn apply_op<'a>(env: Env<'a>, txn: ResourceArc<TxnHandle>, op_cbor: rustler::Bin
         return (atoms::error(), status.to_atom()).encode(env);
     }
 
-    // Extract result data
-    let result_data = blob_to_vec_and_free(&mut result.data);
-
-    // Include provenance token in response if the bridge provided one
-    let has_provenance = !result.provenance.ptr.is_null() && result.provenance.len > 0;
-
-    if has_provenance {
-        let provenance_data = blob_to_vec_and_free(&mut result.provenance);
-        // Free error blob if any
-        free_blob_if_nonnull(&mut result.error_blob);
-        return (atoms::ok(), result_data, provenance_data).encode(env);
-    }
-
-    // Free remaining blobs
-    free_blob_if_nonnull(&mut result.provenance);
+    let data = blob_to_vec_and_free(&mut result.data);
+    let provenance = blob_to_vec_and_free(&mut result.provenance);
     free_blob_if_nonnull(&mut result.error_blob);
-
-    (atoms::ok(), result_data).encode(env)
+    match (data, provenance) {
+        (Ok(data), Ok(provenance)) if provenance.is_empty() => (atoms::ok(), data).encode(env),
+        (Ok(data), Ok(provenance)) => (atoms::ok(), data, provenance).encode(env),
+        (Err(reason), _) | (_, Err(reason)) => (atoms::error(), reason).encode(env),
+    }
 }
 
 /// Get database schema via the core bridge (lith_introspect_schema).
@@ -548,7 +582,7 @@ fn apply_op<'a>(env: Env<'a>, txn: ResourceArc<TxnHandle>, op_cbor: rustler::Bin
 #[rustler::nif]
 fn schema(db: ResourceArc<DbHandle>) -> Result<Vec<u8>, rustler::Atom> {
     let guard = db.lith.lock().map_err(|_| atoms::internal_error())?;
-    let lith_ptr = guard.ok_or_else(|| atoms::invalid_handle())?;
+    let lith_ptr = guard.ok_or_else(atoms::invalid_handle)?;
 
     let mut out_schema = LgBlob::default();
     let mut out_err = LgBlob::default();
@@ -560,13 +594,13 @@ fn schema(db: ResourceArc<DbHandle>) -> Result<Vec<u8>, rustler::Atom> {
 
     free_blob_if_nonnull(&mut out_err);
 
-    let status = LithStatus::from_raw(status_code);
+    let status = LithStatus::from_status_code(status_code);
     if status != LithStatus::Ok {
         free_blob_if_nonnull(&mut out_schema);
         return Err(status.to_atom());
     }
 
-    let data = blob_to_vec_and_free(&mut out_schema);
+    let data = blob_to_vec_and_free(&mut out_schema)?;
 
     // If no schema data returned, provide an empty JSON object
     if data.is_empty() {
@@ -581,7 +615,7 @@ fn schema(db: ResourceArc<DbHandle>) -> Result<Vec<u8>, rustler::Atom> {
 #[rustler::nif]
 fn journal(db: ResourceArc<DbHandle>, since: i64) -> Result<Vec<u8>, rustler::Atom> {
     let guard = db.lith.lock().map_err(|_| atoms::internal_error())?;
-    let lith_ptr = guard.ok_or_else(|| atoms::invalid_handle())?;
+    let lith_ptr = guard.ok_or_else(atoms::invalid_handle)?;
 
     // Clamp negative values to 0 (meaning "from the beginning")
     let since_u64 = if since >= 0 { since as u64 } else { 0 };
@@ -603,13 +637,13 @@ fn journal(db: ResourceArc<DbHandle>, since: i64) -> Result<Vec<u8>, rustler::At
 
     free_blob_if_nonnull(&mut out_err);
 
-    let status = LithStatus::from_raw(status_code);
+    let status = LithStatus::from_status_code(status_code);
     if status != LithStatus::Ok {
         free_blob_if_nonnull(&mut out_text);
         return Err(status.to_atom());
     }
 
-    let data = blob_to_vec_and_free(&mut out_text);
+    let data = blob_to_vec_and_free(&mut out_text)?;
 
     // If no journal data returned, provide an empty JSON array
     if data.is_empty() {

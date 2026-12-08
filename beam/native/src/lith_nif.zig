@@ -141,14 +141,33 @@ fn status_to_atom(status: c_int) [*:0]const u8 {
 var gpa = std.heap.GeneralPurposeAllocator(.{}){};
 const allocator = gpa.allocator();
 
-// Resource types (initialized in nif_init)
-var db_handle_type: ?*beam.resource_type = undefined;
-var txn_handle_type: ?*beam.resource_type = undefined;
+// The OTP adapter owns one heap handle per resource. Serialize explicit closes
+// with operations on the same resource and with garbage collection.
+var resource_mutex: std.Thread.Mutex = .{};
+extern fn lith_make_db_resource(env: ?*beam.env, db: *DbHandle, out: *beam.term) c_int;
+extern fn lith_make_txn_resource(env: ?*beam.env, parent: beam.term, txn: *TxnHandle, out: *beam.term) c_int;
+extern fn lith_get_db_resource(env: ?*beam.env, t: beam.term) ?*DbHandle;
+extern fn lith_get_txn_resource(env: ?*beam.env, t: beam.term) ?*TxnHandle;
+
+export fn lith_drop_db_handle(db: *DbHandle) void {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
+    db.close();
+    allocator.destroy(db);
+}
+
+export fn lith_drop_txn_handle(txn: *TxnHandle) void {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
+    if (txn.db.lith != null) {
+        if (txn.lith_txn) |handle| _ = lith_txn_abort(handle);
+    }
+    allocator.destroy(txn);
+}
 
 // Database handle wrapper — holds an opaque LithDb pointer from the core bridge.
 const DbHandle = struct {
-    lith: *LithDb,
-    path: []const u8,
+    lith: ?*LithDb,
 
     /// Open a database via the core bridge C ABI (lith_db_open).
     fn create(path: []const u8) !*DbHandle {
@@ -171,26 +190,21 @@ const DbHandle = struct {
             return error.InitFailed;
         }
 
+        errdefer _ = lith_db_close(out_db.?);
         const db = try allocator.create(DbHandle);
-        db.* = .{
-            .lith = out_db.?,
-            .path = try allocator.dupe(u8, path),
-        };
-
+        db.* = .{ .lith = out_db.? };
         return db;
     }
 
-    /// Close the database via the core bridge C ABI (lith_db_close) and free memory.
-    fn destroy(self: *DbHandle) void {
-        _ = lith_db_close(self.lith);
-        allocator.free(self.path);
-        allocator.destroy(self);
+    fn close(self: *DbHandle) void {
+        if (self.lith) |db| _ = lith_db_close(db);
+        self.lith = null;
     }
 };
 
 // Transaction handle wrapper — holds an opaque LithTxn pointer from the core bridge.
 const TxnHandle = struct {
-    lith_txn: *LithTxn,
+    lith_txn: ?*LithTxn,
     db: *DbHandle,
     mode: TransactionMode,
 
@@ -235,6 +249,8 @@ export fn version(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.
 /// Parameters: Path (binary)
 /// Returns: {ok, DbRef} | {error, Reason}
 export fn db_open(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 1) {
         return beam.make_badarg(env);
     }
@@ -256,13 +272,15 @@ export fn db_open(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.
     };
 
     // Create resource (opaque reference for Erlang)
-    const db_res = beam.alloc_resource(env, db, db_handle_type) catch {
-        db.destroy();
+    var db_res: beam.term = undefined;
+    if (lith_make_db_resource(env, db, &db_res) == 0) {
+        db.close();
+        allocator.destroy(db);
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "resource_alloc_failed")
         );
-    };
+    }
 
     return beam.make_tuple2(env,
         beam.make_atom(env, "ok"),
@@ -274,24 +292,21 @@ export fn db_open(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.
 /// Parameters: DbRef (resource)
 /// Returns: ok | {error, Reason}
 export fn db_close(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 1) {
         return beam.make_badarg(env);
     }
 
     // Get database handle
-    const db_ptr = beam.get_resource(env, argv[0], DbHandle, db_handle_type) catch {
+    const db = lith_get_db_resource(env, argv[0]) orelse {
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "invalid_handle")
         );
     };
 
-    // SAFETY: db_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in db_open. The NIF resource system
-    // guarantees the pointer is valid while the resource reference is live. Alignment
-    // is met because DbHandle was heap-allocated by allocator.create(DbHandle).
-    const db: *DbHandle = @ptrCast(@alignCast(db_ptr));
-    db.destroy();
+    db.close();
 
     return beam.make_atom(env, "ok");
 }
@@ -300,23 +315,20 @@ export fn db_close(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam
 /// Parameters: DbRef, Mode (read_only | read_write)
 /// Returns: {ok, TxnRef} | {error, Reason}
 export fn txn_begin(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 2) {
         return beam.make_badarg(env);
     }
 
     // Get database handle
-    const db_ptr = beam.get_resource(env, argv[0], DbHandle, db_handle_type) catch {
+    const db = lith_get_db_resource(env, argv[0]) orelse {
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "invalid_handle")
         );
     };
 
-    // SAFETY: db_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in db_open. The NIF resource system
-    // guarantees the pointer is valid while the resource reference is live. Alignment
-    // is met because DbHandle was heap-allocated by allocator.create(DbHandle).
-    const db: *DbHandle = @ptrCast(@alignCast(db_ptr));
 
     // Get transaction mode
     var mode_atom: [32]u8 = undefined;
@@ -338,7 +350,7 @@ export fn txn_begin(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) bea
     var out_err: LgBlob = .{ .ptr = null, .len = 0 };
 
     const status = lith_txn_begin(
-        db.lith,
+        db.lith orelse return invalid_handle(env),
         mode.to_lg_mode(),
         &out_txn,
         &out_err,
@@ -371,14 +383,15 @@ export fn txn_begin(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) bea
     };
 
     // Create resource
-    const txn_res = beam.alloc_resource(env, txn, txn_handle_type) catch {
+    var txn_res: beam.term = undefined;
+    if (lith_make_txn_resource(env, argv[0], txn, &txn_res) == 0) {
         _ = lith_txn_abort(out_txn.?);
         allocator.destroy(txn);
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "resource_alloc_failed"),
         );
-    };
+    }
 
     return beam.make_tuple2(env,
         beam.make_atom(env, "ok"),
@@ -390,34 +403,31 @@ export fn txn_begin(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) bea
 /// Parameters: TxnRef
 /// Returns: ok | {error, Reason}
 export fn txn_commit(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 1) {
         return beam.make_badarg(env);
     }
 
     // Get transaction handle
-    const txn_ptr = beam.get_resource(env, argv[0], TxnHandle, txn_handle_type) catch {
+    const txn = lith_get_txn_resource(env, argv[0]) orelse {
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "invalid_handle")
         );
     };
 
-    // SAFETY: txn_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in txn_begin. The NIF resource
-    // system guarantees the pointer is valid while the resource reference is live.
-    // Alignment is met because TxnHandle was heap-allocated by allocator.create().
-    const txn: *TxnHandle = @ptrCast(@alignCast(txn_ptr));
 
     // Commit the transaction via the core bridge C ABI (lith_txn_commit).
     // This executes the 6-phase WAL: journal -> sync -> blocks -> deletes -> superblock -> sync.
     var out_err: LgBlob = .{ .ptr = null, .len = 0 };
-    const status = lith_txn_commit(txn.lith_txn, &out_err);
+    if (txn.db.lith == null) return invalid_handle(env);
+    const status = lith_txn_commit(txn.lith_txn orelse return invalid_handle(env), &out_err);
 
     // Free error blob regardless of outcome
     if (out_err.ptr != null) lith_blob_free(&out_err);
 
-    // Clean up the Zig-side wrapper regardless of commit outcome
-    allocator.destroy(txn);
+    if (status == @intFromEnum(LithStatus.ok)) txn.lith_txn = null;
 
     if (status != @intFromEnum(LithStatus.ok)) {
         return beam.make_tuple2(env,
@@ -433,26 +443,23 @@ export fn txn_commit(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) be
 /// Parameters: TxnRef
 /// Returns: ok | {error, Reason}
 export fn txn_abort(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 1) {
         return beam.make_badarg(env);
     }
 
     // Get transaction handle
-    const txn_ptr = beam.get_resource(env, argv[0], TxnHandle, txn_handle_type) catch {
+    const txn = lith_get_txn_resource(env, argv[0]) orelse {
         return beam.make_atom(env, "ok"); // Already aborted/invalid
     };
 
-    // SAFETY: txn_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in txn_begin. The NIF resource
-    // system guarantees the pointer is valid while the resource reference is live.
-    // Alignment is met because TxnHandle was heap-allocated by allocator.create().
-    const txn: *TxnHandle = @ptrCast(@alignCast(txn_ptr));
 
     // Abort the transaction via the core bridge C ABI (lith_txn_abort).
-    const status = lith_txn_abort(txn.lith_txn);
+    if (txn.db.lith == null) return invalid_handle(env);
+    const status = lith_txn_abort(txn.lith_txn orelse return beam.make_atom(env, "ok"));
 
-    // Clean up the Zig-side wrapper regardless of abort outcome
-    allocator.destroy(txn);
+    if (status == @intFromEnum(LithStatus.ok)) txn.lith_txn = null;
 
     if (status != @intFromEnum(LithStatus.ok)) {
         return beam.make_tuple2(env,
@@ -469,23 +476,20 @@ export fn txn_abort(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) bea
 /// Parameters: TxnRef, OpCbor (binary)
 /// Returns: {ok, ResultCbor} | {ok, ResultCbor, ProvenanceCbor} | {error, Reason}
 export fn apply(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 2) {
         return beam.make_badarg(env);
     }
 
     // Get transaction handle
-    const txn_ptr = beam.get_resource(env, argv[0], TxnHandle, txn_handle_type) catch {
+    const txn = lith_get_txn_resource(env, argv[0]) orelse {
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "invalid_handle"),
         );
     };
 
-    // SAFETY: txn_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in txn_begin. The NIF resource
-    // system guarantees the pointer is valid while the resource reference is live.
-    // Alignment is met because TxnHandle was heap-allocated by allocator.create().
-    const txn: *TxnHandle = @ptrCast(@alignCast(txn_ptr));
 
     // Get CBOR operation binary
     var cbor_bin: beam.binary = undefined;
@@ -504,7 +508,8 @@ export fn apply(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.te
 
     // Apply the operation via the core bridge C ABI (lith_apply).
     // The bridge parses the CBOR/JSON payload, validates it, and buffers the write.
-    const result: LgResult = lith_apply(txn.lith_txn, cbor_data.ptr, cbor_data.len);
+    if (txn.db.lith == null) return invalid_handle(env);
+    const result: LgResult = lith_apply(txn.lith_txn orelse return invalid_handle(env), cbor_data.ptr, cbor_data.len);
 
     if (result.status != @intFromEnum(LithStatus.ok)) {
         // Free any blobs the bridge may have allocated
@@ -594,29 +599,26 @@ export fn apply(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.te
 /// Parameters: DbRef
 /// Returns: {ok, SchemaJson} | {error, Reason}
 export fn schema(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 1) {
         return beam.make_badarg(env);
     }
 
     // Get database handle from resource
-    const db_ptr = beam.get_resource(env, argv[0], DbHandle, db_handle_type) catch {
+    const db = lith_get_db_resource(env, argv[0]) orelse {
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "invalid_handle"),
         );
     };
 
-    // SAFETY: db_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in db_open. The NIF resource system
-    // guarantees the pointer is valid while the resource reference is live. Alignment
-    // is met because DbHandle was heap-allocated by allocator.create(DbHandle).
-    const db: *DbHandle = @ptrCast(@alignCast(db_ptr));
 
     // Call the core bridge to introspect the schema
     var out_schema: LgBlob = .{ .ptr = null, .len = 0 };
     var out_err: LgBlob = .{ .ptr = null, .len = 0 };
 
-    const status = lith_introspect_schema(db.lith, &out_schema, &out_err);
+    const status = lith_introspect_schema(db.lith orelse return invalid_handle(env), &out_schema, &out_err);
 
     // Free error blob regardless of outcome
     if (out_err.ptr != null) lith_blob_free(&out_err);
@@ -667,23 +669,20 @@ export fn schema(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.t
 /// Parameters: DbRef, Since (integer)
 /// Returns: {ok, JournalJson} | {error, Reason}
 export fn journal(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.term {
+    resource_mutex.lock();
+    defer resource_mutex.unlock();
     if (argc != 2) {
         return beam.make_badarg(env);
     }
 
     // Get database handle from resource
-    const db_ptr = beam.get_resource(env, argv[0], DbHandle, db_handle_type) catch {
+    const db = lith_get_db_resource(env, argv[0]) orelse {
         return beam.make_tuple2(env,
             beam.make_atom(env, "error"),
             beam.make_atom(env, "invalid_handle"),
         );
     };
 
-    // SAFETY: db_ptr comes from beam.get_resource() which retrieves the pointer
-    // originally stored by beam.alloc_resource() in db_open. The NIF resource system
-    // guarantees the pointer is valid while the resource reference is live. Alignment
-    // is met because DbHandle was heap-allocated by allocator.create(DbHandle).
-    const db: *DbHandle = @ptrCast(@alignCast(db_ptr));
 
     // Get the 'since' sequence number
     var since_val: c_int = undefined;
@@ -706,7 +705,7 @@ export fn journal(env: ?*beam.env, argc: c_int, argv: [*c]const beam.term) beam.
     var out_text: LgBlob = .{ .ptr = null, .len = 0 };
     var out_err: LgBlob = .{ .ptr = null, .len = 0 };
 
-    const status = lith_render_journal(db.lith, since, opts, &out_text, &out_err);
+    const status = lith_render_journal(db.lith orelse return invalid_handle(env), since, opts, &out_text, &out_err);
 
     // Free error blob regardless of outcome
     if (out_err.ptr != null) lith_blob_free(&out_err);
@@ -769,55 +768,6 @@ extern fn enif_get_int(env: ?*beam.env, term: beam.term, ip: *c_int) callconv(.c
 // NIF Initialization
 //==============================================================================
 
-const nif_funcs = [_]beam.ErlNifFunc{
-    .{ .name = "version", .arity = 0, .fptr = version, .flags = 0 },
-    .{ .name = "db_open", .arity = 1, .fptr = db_open, .flags = 0 },
-    .{ .name = "db_close", .arity = 1, .fptr = db_close, .flags = 0 },
-    .{ .name = "txn_begin", .arity = 2, .fptr = txn_begin, .flags = 0 },
-    .{ .name = "txn_commit", .arity = 1, .fptr = txn_commit, .flags = 0 },
-    .{ .name = "txn_abort", .arity = 1, .fptr = txn_abort, .flags = 0 },
-    .{ .name = "apply", .arity = 2, .fptr = apply, .flags = 0 },
-    .{ .name = "schema", .arity = 1, .fptr = schema, .flags = 0 },
-    .{ .name = "journal", .arity = 2, .fptr = journal, .flags = 0 },
-};
-
-export fn nif_init(env: ?*beam.env, priv_data: [*c]?*anyopaque, load_info: beam.term) c_int {
-    _ = priv_data;
-    _ = load_info;
-
-    // Check env is valid
-    if (env == null) {
-        return 1;
-    }
-
-    // Register resource types
-    db_handle_type = beam.open_resource_type(env, "db_handle", null) catch {
-        return 1;
-    };
-
-    txn_handle_type = beam.open_resource_type(env, "txn_handle", null) catch {
-        return 1;
-    };
-
-    return 0;
+fn invalid_handle(env: ?*beam.env) beam.term {
+    return beam.make_tuple2(env, beam.make_atom(env, "error"), beam.make_atom(env, "invalid_handle"));
 }
-
-export const nif_entry = beam.ErlNifEntry{
-    .major = beam.ERL_NIF_MAJOR_VERSION,
-    .minor = beam.ERL_NIF_MINOR_VERSION,
-    .name = "lith_nif",
-    .num_of_funcs = nif_funcs.len,
-    // SAFETY: nif_funcs is a file-level const array of ErlNifFunc structs with
-    // stable lifetime (static storage). The @constCast is required because the
-    // ErlNifEntry C ABI expects a mutable pointer, but the BEAM runtime only
-    // reads from this array. The @ptrCast converts [*]ErlNifFunc to [*c]const
-    // ErlNifFunc to match the C ABI pointer convention.
-    .funcs = @ptrCast(@constCast(&nif_funcs)),
-    .load = nif_init,
-    .reload = null,
-    .upgrade = null,
-    .unload = null,
-    .vm_variant = "beam.vanilla",
-    .options = 1,
-    .sizeof_ErlNifResourceTypeInit = @sizeOf(beam.ErlNifResourceTypeInit),
-};

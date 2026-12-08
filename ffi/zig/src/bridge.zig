@@ -170,7 +170,7 @@ export fn lith_open(
     // Delegates to core-zig/src/bridge.zig lith_db_open
     var err_blob: core_bridge.LgBlob = undefined;
     const status = core_bridge.lith_db_open(
-        @ptrCast(path),
+        path,
         @intCast(path_len),
         null,
         0,
@@ -223,7 +223,7 @@ export fn lith_create(
     // block_count is validated above but otherwise unused: core-zig auto-grows storage.
     var err_blob: core_bridge.LgBlob = undefined;
     const status = core_bridge.lith_db_open(
-        @ptrCast(path),
+        path,
         @intCast(path_len),
         null,
         0,
@@ -741,13 +741,8 @@ test "validate_c_string accepts valid strings" {
 }
 
 test "validate_c_string rejects oversized strings" {
-    var buf: [200]u8 = undefined;
-    @memset(&buf, 'A');
-    buf[199] = 0;
-    // SAFETY: buf is a stack-allocated [200]u8 with buf[199] = 0 (null terminator).
-    // The cast to [*:0]const u8 is safe because the sentinel byte is guaranteed
-    // present at the end. The array has byte alignment which matches u8 requirements.
-    const long_str: [*:0]const u8 = @ptrCast(&buf);
+    const buf = [_:0]u8{'A'} ** 199;
+    const long_str: [*:0]const u8 = &buf;
     try testing.expect(!validate_c_string(long_str, 100));
 }
 
