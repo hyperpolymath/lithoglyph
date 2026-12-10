@@ -19,7 +19,9 @@ can-create-files = true
 # What AI agents must NOT do:
 # - Never use banned language patterns (believe_me, unsafeCoerce, etc.)
 # - Never commit secrets or credentials
-# - Never use banned languages (TypeScript, Python, Go, etc.)
+# - Use AffineScript for new application code. TypeScript is permitted only
+#   where AffineScript cannot run, such as MCP protocol glue and runtime APIs.
+# - ReScript, Python and Go remain prohibited for new application code.
 # - Never place state files in repository root (must be in .machine_readable/)
 # - Never use AGPL license (use MPL-2.0)
 
