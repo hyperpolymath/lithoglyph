@@ -14,7 +14,7 @@ Initial development phase.
 * [x] `verifyProofPure` fails closed; one-byte proof rejected by test
 * [x] `mergeUnmergeIdentity` proved in Idris2 and gated (DOM-1)
 * [ ] Replace the ten template stubs in `verification/proofs/` with real proofs (owner ruling; scope to confirm)
-* [ ] Correct the remaining "verified normaliser" claims — SECURITY, WHITEPAPER, docs/lithoglyph/ROADMAP, TOPOLOGY, .claude/CLAUDE.md corrected and a CHANGELOG correction entry added (2026-12-15); still open for the owner: the illustrative `PROOF:` block in `spec/self-normalizing.adoc`, and wording in `normalizer/lean/Proofs.lean` / `normalizer/lakefile.lean` comments
+* [ ] Correct the remaining "verified normaliser" claims — SECURITY, WHITEPAPER, docs/lithoglyph/ROADMAP, TOPOLOGY, .claude/CLAUDE.md and CHANGELOG now say "not verified" and point at link:PROOF-STATUS.adoc[proof status] (2026-12-15); still open for the owner: the illustrative `PROOF:` block in `spec/self-normalizing.adoc`, and comments in `normalizer/lean/Proofs.lean` / `normalizer/lakefile.lean`
 * [ ] Repair CI: lockfile pin for secret scans, SonarQube authorisation, `just` on the E2E runner
 
 The Lean normaliser is not verified. Detail: link:../handover/2026-12-08-audit-fixes.adoc[handover note], link:PROOF-STATUS.adoc[proof status].

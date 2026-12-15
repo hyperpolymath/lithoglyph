@@ -426,12 +426,7 @@ or BCNF.
 * *Proof-carrying evolution:* Schema changes carry proofs that normalization
 is preserved (or intentionally violated with justification).
 
-The normaliser is not verified. As of 2026-12 the Lean 4 code contains nine
-machine-checked theorems, all about the functional-dependency and
-lossless-decomposition _definitions_ and the fail-closed proof-checker stub.
-Losslessness of `synthesize3NF` and `decomposeToBCNF` is open, and
-`verifyProofPure` rejects every proof. (An earlier version of this paper said
-"52 Lean 4 proofs"; those were `#eval` lines, not theorems.)
+The normaliser is not verified; see link:../status/PROOF-STATUS.adoc[proof status].
 
 [[82-idris2-abi]]
 ==== 8.2 Idris2 ABI

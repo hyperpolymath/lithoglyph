@@ -10,15 +10,8 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Corrected
 
-* *2026-12-15 — correction to earlier entries.* Entries below (including
-1.0.0 "Proof-Carrying Operations - Lean 4 integration for verified
-transformations") describe the Lean 4 normaliser as providing verified
-transformations. That was not true when written and is not true now. The
-normaliser contains nine theorems about its functional-dependency and
-lossless-decomposition definitions and its fail-closed proof-checker stub;
-losslessness of `synthesize3NF` and `decomposeToBCNF` is unproved, and
-`verifyProofPure` rejects every proof. The earlier entries are left as
-written. See link:docs/status/PROOF-STATUS.adoc[proof status].
+* *2026-12-15:* earlier entries call the Lean 4 normaliser's transformations verified; it is not verified.
+See link:docs/status/PROOF-STATUS.adoc[proof status]. The earlier entries are left as written.
 
 '''''
 
