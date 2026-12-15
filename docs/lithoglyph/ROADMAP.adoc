@@ -161,7 +161,7 @@ Architecture changed from C ABI to Zig-only ABI for better safety and integratio
 * ✅ Normal form analysis (1NF-BCNF) with violation detection
 * ✅ Generate human/agent-readable proposals
 * ✅ Three-phase migration (Announce → Shadow → Commit) with rollback
-* ❌ Lean4 proofs for verified transformations — NOT met. The Lean code has nine theorems about FD and lossless-decomposition definitions and the fail-closed stub; losslessness of `synthesize3NF`/`decomposeToBCNF` is open (see link:../status/PROOF-STATUS.adoc[proof status])
+* ❌ Lean4 proofs for verified transformations — not met; not verified, see link:../status/PROOF-STATUS.adoc[proof status]
 
 === Resolved Questions
 

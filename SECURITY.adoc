@@ -225,11 +225,7 @@ multi-language stack:
 dependent types
 * *Zero `+believe_me+`*: Hard invariant — no trust shortcuts in ABI
 definitions
-* *Lean 4 normaliser (not verified)*: nine machine-checked theorems about the
-functional-dependency and lossless-decomposition _definitions_ and the
-fail-closed proof-checker stub. Nothing proves that `synthesize3NF` or
-`decomposeToBCNF` are lossless (OPEN), and `verifyProofPure` rejects every
-proof. See link:docs/status/PROOF-STATUS.adoc[proof status].
+* *Lean 4 normaliser*: not verified; see link:docs/status/PROOF-STATUS.adoc[proof status].
 * *GQL-DT*: Query correctness verified with dependent types
 
 ==== Memory Safety
