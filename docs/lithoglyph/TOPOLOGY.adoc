@@ -49,8 +49,8 @@
     │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  │
     │  │  Idris2 ABI  │  │  Lean 4      │  │  GQL-DT      │  │
     │  │  src/Lith/   │  │  normalizer/ │  │  gql-dt/     │  │
-    │  │  3 files     │  │  52 proofs   │  │  Lean 4      │  │
-    │  │  0 believe_me│  │  FD discovery│  │  type-safe   │  │
+    │  │  3 files     │  │  9 theorems  │  │  Lean 4      │  │
+    │  │  0 believe_me│  │  unverified  │  │  type-safe   │  │
     │  └──────────────┘  └──────────────┘  │  queries     │  │
     │                                       └──────────────┘  │
     │  ┌──────────────┐  ┌──────────────┐                     │

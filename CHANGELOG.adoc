@@ -8,6 +8,18 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 === https://github.com/hyperpolymath/lithoglyph/compare/v2.0.0...HEAD[Unreleased]
 
+==== Corrected
+
+* *2026-12-15 — correction to earlier entries.* Entries below (including
+1.0.0 "Proof-Carrying Operations - Lean 4 integration for verified
+transformations") describe the Lean 4 normaliser as providing verified
+transformations. That was not true when written and is not true now. The
+normaliser contains nine theorems about its functional-dependency and
+lossless-decomposition definitions and its fail-closed proof-checker stub;
+losslessness of `synthesize3NF` and `decomposeToBCNF` is unproved, and
+`verifyProofPure` rejects every proof. The earlier entries are left as
+written. See link:docs/status/PROOF-STATUS.adoc[proof status].
+
 '''''
 
 === https://github.com/hyperpolymath/lithoglyph/compare/v1.2.0...v2.0.0[2.0.0] - 2026-01-12

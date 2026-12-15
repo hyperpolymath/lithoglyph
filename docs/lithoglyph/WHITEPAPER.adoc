@@ -416,8 +416,9 @@ preserving each community's interpretation without forcing consensus.
 [[81-schema-normalisation]]
 ==== 8.1 Schema Normalisation
 
-Lithoglyph's normaliser (implemented in Factor {plus} Lean 4) provides formally
-verified schema evolution:
+Lithoglyph's normaliser (implemented in Factor {plus} Lean 4) is designed to
+provide formally verified schema evolution. The points below are design goals,
+not established results:
 
 * *Functional dependency discovery:* Automatically identifies FDs in data.
 * *Normal form predicates:* Proves that schema satisfies 1NF, 2NF, 3NF,
@@ -425,7 +426,12 @@ or BCNF.
 * *Proof-carrying evolution:* Schema changes carry proofs that normalization
 is preserved (or intentionally violated with justification).
 
-52 Lean 4 proofs verify normaliser correctness.
+The normaliser is not verified. As of 2026-12 the Lean 4 code contains nine
+machine-checked theorems, all about the functional-dependency and
+lossless-decomposition _definitions_ and the fail-closed proof-checker stub.
+Losslessness of `synthesize3NF` and `decomposeToBCNF` is open, and
+`verifyProofPure` rejects every proof. (An earlier version of this paper said
+"52 Lean 4 proofs"; those were `#eval` lines, not theorems.)
 
 [[82-idris2-abi]]
 ==== 8.2 Idris2 ABI
@@ -451,7 +457,7 @@ ABI/FFI standard:
 |Source quality |Application-level |No |No |*PROMPT framework*
 |Dependent types |No |No |No |*GQL-DT tier*
 |Multi-model |Relational only |API layer |Graph only |*Document {plus} Edge {plus} Relational*
-|Schema evolution proofs |No |No |No |*Lean 4 verified*
+|Schema evolution proofs |No |No |No |*Goal; not yet verified*
 |Narrative navigation |No |No |No |*Navigation paths*
 |===
 

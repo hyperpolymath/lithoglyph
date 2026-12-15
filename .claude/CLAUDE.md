@@ -10,7 +10,7 @@ Multi-language stack in dependency order:
 3. **Zig** (ffi/zig/) — Delegation layer that forwards to core-zig
 4. **Idris2** (src/Lith/) — Dependent-type ABI proofs, memory layout verification
 5. **Factor** (core-factor/) — GQL runtime: parser, planner, executor
-6. **Lean 4** (normalizer/) — Normalization proofs, FD discovery (52 proofs)
+6. **Lean 4** (normalizer/) — FD and decomposition definitions, 9 theorems about them; NOT verified
 7. **Lean 4** (gql-dt/) — Dependently-typed Glyph Query Language
 8. **Zig + Rust** (beam/) — BEAM NIFs for Elixir/Erlang integration
 9. **Elixir** (lith-http/) — Phoenix HTTP API, control plane
@@ -25,7 +25,7 @@ Subprojects with own `.machine_readable/`: gql-dt/, glyphbase/, lith-http/
 svalinn (TLS) → lith-http (Elixir :4000) → BEAM NIFs → core-zig (C ABI) → core-forth (blocks)
                                                  ↑
                               Idris2 ABI proofs (src/Lith/) verify bridge contracts
-                              Lean 4 normalizer verifies schema correctness
+                              Lean 4 normalizer: theorems on FD definitions only (not verified)
                               GQL-DT (Lean 4) verifies query correctness
                               Factor GQL plans and executes queries
 ```
@@ -92,7 +92,7 @@ idris2 --source-dir src --check src/Lith/LithBridge.idr
 idris2 --source-dir src --check src/Lith/LithLayout.idr
 idris2 --source-dir src --check src/Lith/LithForeign.idr
 
-# 5. Lean 4 normalizer (52 proofs)
+# 5. Lean 4 normalizer (9 theorems on definitions; not verified)
 cd normalizer && lake build
 
 # 6. Factor runtime
@@ -131,7 +131,7 @@ just build-all # everything in dependency order
 | core-zig | PASS | PASS | 19 real functions, WAL commit |
 | ffi/zig | PASS | PASS | Delegates to core-zig |
 | Idris2 ABI | PASS | N/A | 3 files type-check clean, 0 believe_me |
-| Lean 4 normalizer | PASS | 52 PASS | FD discovery proofs |
+| Lean 4 normalizer | PASS | 11 `#guard` + fail-closed exe | 9 theorems on definitions and the fail-closed stub; not verified |
 | core-factor | PASS | N/A | GQL parser/planner/executor |
 | BEAM NIF (Zig) | PASS | N/A | Real FFI calls |
 | BEAM NIF (Rust) | PASS | N/A | Rustler 0.35, 0 warnings |
