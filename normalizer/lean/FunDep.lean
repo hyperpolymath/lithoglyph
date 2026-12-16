@@ -312,6 +312,83 @@ theorem heath_lossless (s : Schema) (fd : FunDep s) (t1 t2 : Schema)
     · exact ⟨u, hu, fun a ha => hagree a (h1 a ha)⟩
     · exact ⟨u, hu, fun a ha => hagree a (h2 a ha)⟩
 
+/-! ## Worked instance: the employees/departments split of spec/self-normalizing.adoc
+
+The spec's "Normalization Narrative" splits
+`employees(employee_id, name, department, dept_location, salary)` into
+`employees(employee_id, name, department, salary)` and
+`departments(department, dept_location)`. The two theorems below are about
+that one decomposition, stated by hand. They say nothing about what
+`synthesize3NF` or `decomposeToBCNF` output. -/
+
+/-- Source schema of the spec example. -/
+def specEmployees : Schema :=
+  { attributes := ["employee_id", "name", "department", "dept_location", "salary"] }
+
+/-- The transitive dependency department → dept_location. -/
+def specDeptFD : FunDep specEmployees :=
+  { determinant := ["department"], dependent := ["dept_location"] }
+
+/-- Target `departments(department, dept_location)`. -/
+def specDepartmentsTarget : Schema := { attributes := ["department", "dept_location"] }
+
+/-- Target `employees(employee_id, name, department, salary)`. -/
+def specEmployeesTarget : Schema :=
+  { attributes := ["employee_id", "name", "department", "salary"] }
+
+/-- The decomposition shown in the spec. -/
+def specSplit : Decomposition :=
+  { source := specEmployees, targets := [specDepartmentsTarget, specEmployeesTarget] }
+
+/-- The spec's split is lossless *given* department → dept_location: an
+    instance of `heath_lossless`. The shared attribute `department` is the
+    determinant of an FD whose dependent covers the rest of `departments`. -/
+theorem specSplit_lossless : LosslessDecomposition specSplit [specDeptFD] := by
+  apply heath_lossless specEmployees specDeptFD specDepartmentsTarget specEmployeesTarget <;>
+    simp [specEmployees, specDeptFD, specDepartmentsTarget, specEmployeesTarget]
+
+/-- A tuple over the spec's source schema; undefined elsewhere. -/
+def specTuple (e n d l s : String) : Tuple := fun attr =>
+  if attr = "employee_id" then some e
+  else if attr = "name" then some n
+  else if attr = "department" then some d
+  else if attr = "dept_location" then some l
+  else if attr = "salary" then some s
+  else none
+
+/-- Two employees in the same department recorded with different locations
+    (so department → dept_location fails). -/
+def specLossyWitness : Relation specSplit.source :=
+  [specTuple "e1" "n1" "d" "l1" "s1", specTuple "e2" "n2" "d" "l2" "s2"]
+
+/-- Without the FD the same split is NOT lossless, although the targets still
+    share the attribute `department`. A common attribute alone is not a reason
+    for a lossless join. -/
+theorem specSplit_not_lossless_without_fd : ¬ LosslessDecomposition specSplit [] := by
+  intro h
+  have hiff := h.joinEqualsSource specLossyWitness (fun _ hfd => nomatch hfd)
+    (specTuple "e1" "n1" "d" "l2" "s1")
+  have hjoin : InJoinOfProjections specSplit specLossyWitness
+      (specTuple "e1" "n1" "d" "l2" "s1") := by
+    intro tgt htgt
+    simp [specSplit] at htgt
+    rcases htgt with rfl | rfl
+    · refine ⟨specTuple "e2" "n2" "d" "l2" "s2", by simp [specLossyWitness], ?_⟩
+      intro a ha
+      simp [specDepartmentsTarget] at ha
+      rcases ha with rfl | rfl <;> simp [specTuple]
+    · refine ⟨specTuple "e1" "n1" "d" "l1" "s1", by simp [specLossyWitness], ?_⟩
+      intro a ha
+      simp [specEmployeesTarget] at ha
+      rcases ha with rfl | rfl | rfl | rfl <;> simp [specTuple]
+  obtain ⟨u, hu, hagree⟩ := hiff.mp hjoin
+  have hE := hagree "employee_id" (by simp [specSplit, specEmployees])
+  have hL := hagree "dept_location" (by simp [specSplit, specEmployees])
+  simp [specLossyWitness] at hu
+  rcases hu with rfl | rfl
+  · simp [specTuple] at hL
+  · simp [specTuple] at hE
+
 /-- Proof that a decomposition preserves all functional dependencies.
     Every FD X → Y in the original schema is preserved if X ∪ Y ⊆ Ri
     for some target relation Ri. -/

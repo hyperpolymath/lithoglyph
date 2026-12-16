@@ -312,6 +312,12 @@ Provenance: Journal entries #4515-#4518
 
 === Normalization Narrative
 
+NOTE: This narrative is illustrative target output. Lithoglyph does not generate
+it, or any per-migration proof, today; see
+link:../docs/status/PROOF-STATUS.adoc[proof status]. The lossless-join claim for
+this one hand-stated decomposition is machine-checked (`specSplit_lossless`).
+The dependency-preservation line is not.
+
 [source,text]
 ----
 SCHEMA EVOLUTION: NORMALIZATION TO 3NF
@@ -338,14 +344,19 @@ WHY:
   - Deletion anomaly: Deleting last employee loses dept location
 
 PROOF:
-  Equivalence verified by Lean 4 proof: proofs/normalize-4521.lean
-  Lossless join: ✓ (department is common attribute)
+  Lossless join: ✓ (department → dept_location holds, and department is
+    the shared attribute: Heath's theorem)
+    Lean 4: specSplit_lossless, normalizer/lean/FunDep.lean
   Dependency preservation: ✓ (all FDs map to exactly one new table)
 
 REVERSIBILITY:
   Command: ROLLBACK TO "pre-3nf-normalization"
   Journal: #4522 (forward), #4523 (inverse stored)
 ----
+
+A shared attribute alone does not make a join lossless: without
+department → dept_location the same split loses information
+(`specSplit_not_lossless_without_fd`, same file).
 
 == Configuration
 

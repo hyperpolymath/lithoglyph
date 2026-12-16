@@ -16,14 +16,15 @@
 | Security (SEC) | 0 | 0 | 0 | 0 | 0
 | Concurrency (CONC) | 0 | 0 | 0 | 0 | 0
 | Algorithm (ALG) | 0 | 0 | 0 | 0 | 0
-| Domain (DOM) | 4 | 4 | 0 | 0 | 0
-| *Total* | *11* | *4* | *0* | *0* | *7*
+| Domain (DOM) | 5 | 5 | 0 | 0 | 0
+| *Total* | *12* | *5* | *0* | *0* | *7*
 |===
 
-*Overall*: 4 of 11 tracked obligations have a checked proof: Bofig merge
-reversibility in Idris2 (DOM-1) and three obligations about the Lean
+*Overall*: 5 of 12 tracked obligations have a checked proof: Bofig merge
+reversibility in Idris2 (DOM-1), three obligations about the Lean
 normaliser's _definitions_ and its fail-closed stub (DOM-2 to DOM-4 below),
-discharged by the nine theorems in `normalizer/lean` named in those rows. *The Lean normaliser is not verified*: nothing proves that
+and one worked instance from the spec (DOM-5), discharged by the eleven
+theorems in `normalizer/lean` named in those rows. *The Lean normaliser is not verified*: nothing proves that
 `synthesize3NF` or `decomposeToBCNF` are lossless or dependency-preserving,
 and `Bridge.verifyProofPure` rejects every proof because no checker exists.
 
@@ -41,9 +42,10 @@ and `Bridge.verifyProofPure` rejects every proof because no checker exists.
 | DOM-2 | `FDHolds` is relative to the relation: holds vacuously in the empty relation (`fdHolds_empty`), and can hold in one relation while failing in another (`fdHolds_depends_on_relation`). Supporting: `fdHolds_singleton`, `not_fdHolds_violatingAB` | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext, Classical.choice
 | DOM-3 | With no FDs (empty FD list), splitting R(A,B) into R1(A), R2(B) is NOT a `LosslessDecomposition` (`split_AB_not_lossless`); identity decomposition is (`identity_lossless`); Heath's theorem, binary case (`heath_lossless`) | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-07 | `lake build` in normalizer/lean; axioms: propext
 | DOM-4 | `verifyProofPure` accepts no proof (`verifyProofPure_rejects_all`) and every rejection carries an explanation (`verifyProofPure_always_explains`) — a fail-closed guarantee about a stub, not a verification result | Lean 4.15.0 | normalizer/lean/Bridge.lean | 2026-12-07 | `lake build` in normalizer/lean; no axioms
+| DOM-5 | Worked instance from spec/self-normalizing.adoc, stated by hand: splitting employees(employee_id, name, department, dept_location, salary) into departments(department, dept_location) and employees(employee_id, name, department, salary) is a `LosslessDecomposition` given department → dept_location (`specSplit_lossless`, an instance of `heath_lossless`), and is NOT one with no FDs (`specSplit_not_lossless_without_fd`). One decomposition only; says nothing about `synthesize3NF`/`decomposeToBCNF` output or dependency preservation | Lean 4.15.0 | normalizer/lean/FunDep.lean | 2026-12-15 | `lake build` in normalizer/lean; axioms: propext, Classical.choice, Quot.sound
 |===
 
-DOM-1 is an engineering proof (Idris2); DOM-2 to DOM-4 are engineering/regression theorems, not graded theory theorems: no
+DOM-1 is an engineering proof (Idris2); DOM-2 to DOM-5 are engineering/regression theorems, not graded theory theorems: no
 Proof Witness Grade is claimed, and they have not been rechecked in a second
 prover.
 
@@ -98,7 +100,7 @@ just proof-check-idris2
 # Check all Lean4 proofs under verification/proofs/lean4
 just proof-check-lean4
 
-# Check the Lean normaliser theorems (DOM-2..DOM-4) and run its tests.
+# Check the Lean normaliser theorems (DOM-2..DOM-5) and run its tests.
 # proof-check-lean4 does NOT cover normalizer/lean.
 just test-lean
 
@@ -125,4 +127,5 @@ panic-attack assail --proofs-only
 | 2026-12-07 | Audit fixes: `FDHolds` and `LosslessDecomposition` redefined with regression theorems (DOM-2, DOM-3); `verifyProofPure` made fail-closed (DOM-4); `?mergeUnmergeStep` recorded as OPEN (DOM-1) | Audit follow-up
 | 2026-12-07 | DOM-1 closed: `mergeUnmergeIdentity` proved and gated; `check-proofs.sh idris2` now fails on open holes | Audit follow-up
 | 2026-12-15 | Wording: DOM-2 to DOM-4 are three obligations discharged by nine theorems (summary said "three regression theorems"); the three theorems not previously named are now listed in their rows. No proof changed | Audit follow-up
+| 2026-12-15 | DOM-5 added: spec example split proved lossless given its FD, and not lossless without it; theorem count nine → eleven | Audit follow-up
 |===
