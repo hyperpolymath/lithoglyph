@@ -258,6 +258,10 @@ static int test_delete_block(void) {
     LithTxn* txn = NULL;
     LgBlob err = {0};
 
+    /* Start from an empty file: the delete below names block 1, which is the
+     * first insert only in a new database. A file left by an earlier run
+     * already has block 1 deleted, and deleting it again is now refused. */
+    remove("test-delete.lgh");
     if (open_test_db("test-delete.lgh", &db, &err)) return 1;
 
     /* Insert a block */

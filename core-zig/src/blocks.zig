@@ -373,8 +373,12 @@ pub const BlockStorage = struct {
         steps_left: usize,
         /// When the cut lands on a block write, write its first half.
         torn: bool = false,
-        /// Set once the cut has happened; every later step fails too.
+        /// Set once the cut has happened.
         fired: bool = false,
+        /// False (the default): every step after the cut fails too, as for a
+        /// process that has stopped. True: only the cut step fails, as for
+        /// a transient I/O error.
+        once: bool = false,
     };
 
     /// Count one disk step against the fault hook. Returns true when this
@@ -382,6 +386,12 @@ pub const BlockStorage = struct {
     fn step(self: *BlockStorage) bool {
         if (self.fault) |*f| {
             if (f.steps_left == 0) {
+                // A transient fault lets every later step through.
+                if (f.once) {
+                    if (f.fired) return false;
+                    f.fired = true;
+                    return true;
+                }
                 f.fired = true;
                 return true;
             }

@@ -115,6 +115,9 @@ const TxnState = struct {
     db: *DbState,
     mode: LgTxnMode,
     is_active: bool,
+    /// Set when a commit failed part-way. A failed transaction can only be
+    /// aborted: see `failCommit`.
+    failed: bool = false,
     sequence: u64,
     pending_writes: std.ArrayList(PendingWrite),
     pending_deletes: std.ArrayList(u64), // block IDs to delete
@@ -307,6 +310,32 @@ pub export fn lith_txn_begin(
     return .ok;
 }
 
+/// Fail a commit: report the error and make the transaction unusable. The
+/// handle stays registered so the caller can still abort it.
+fn failCommit(state: *TxnState, out_err: *LgBlob, status: LgStatus, message: []const u8) LgStatus {
+    state.failed = true;
+    state.is_active = false;
+    out_err.* = createErrorBlob(status, message);
+    return status;
+}
+
+/// True when `block_id` names a document this transaction may update or
+/// delete: one it has itself inserted and not yet committed, or one on disk
+/// that reads back clean, is a document and is not deleted.
+///
+/// Nothing else is a legal target. In particular block 0 is the superblock
+/// and journal blocks are the audit trail; an update aimed at either would
+/// overwrite it with a document block.
+fn isLiveDocument(state: *TxnState, block_id: u64) bool {
+    for (state.pending_writes.items) |pw| {
+        if (pw.is_new and pw.block_id == block_id) return true;
+    }
+    const block = state.db.storage.readBlock(block_id) catch return false;
+    if (block.header.block_type != @intFromEnum(blocks.BlockType.document)) return false;
+    if (block.header.flags & 0x08 != 0) return false; // FLAG_DELETED
+    return true;
+}
+
 /// Commit a transaction
 ///
 /// @param txn Transaction handle
@@ -324,61 +353,84 @@ pub export fn lith_txn_commit(txn: ?*LgTxn, out_err: *LgBlob) LgStatus {
         return .err_invalid_argument;
     };
 
+    if (state.failed) {
+        out_err.* = createErrorBlob(.err_txn_not_active, "Transaction failed during commit; abort it");
+        return .err_txn_not_active;
+    }
+
     if (!state.is_active) {
         out_err.* = createErrorBlob(.err_txn_already_committed, "Transaction already committed");
         return .err_txn_already_committed;
     }
 
-    // Atomic commit with WAL ordering:
-    // Phase 1: Write all journal entries (WAL — durable before data)
+    // Check every update and delete target again before anything is written:
+    // another transaction may have deleted it since the operation was
+    // buffered. Failing here leaves the file untouched.
+    for (state.pending_writes.items) |pw| {
+        if (!pw.is_new and !isLiveDocument(state, pw.block_id)) {
+            return failCommit(state, out_err, .err_not_found, "Block to update is not a live document");
+        }
+    }
+    for (state.pending_deletes.items) |block_id| {
+        if (!isLiveDocument(state, block_id)) {
+            return failCommit(state, out_err, .err_not_found, "Block to delete is not a live document");
+        }
+    }
+
+    // From here on a failure may leave journal entries or blocks behind, so
+    // the transaction is marked failed: committing it again would append its
+    // journal entries a second time. Every step that fails fails the commit;
+    // none is skipped.
+
+    // Phase 1: Write all journal entries
     for (state.pending_writes.items) |pw| {
         _ = state.db.storage.appendJournal(pw.journal_msg) catch {
-            out_err.* = createErrorBlob(.err_internal, "Journal write failed during commit");
-            return .err_internal;
+            return failCommit(state, out_err, .err_internal, "Journal write failed during commit");
         };
     }
     for (state.pending_deletes.items) |block_id| {
         var del_buf: [80]u8 = undefined;
-        const del_msg = std.fmt.bufPrint(&del_buf, "DELETE block_id={d}", .{block_id}) catch continue;
+        const del_msg = std.fmt.bufPrint(&del_buf, "DELETE block_id={d}", .{block_id}) catch {
+            return failCommit(state, out_err, .err_internal, "Failed to format journal during commit");
+        };
         _ = state.db.storage.appendJournal(del_msg) catch {
-            out_err.* = createErrorBlob(.err_internal, "Journal write failed during commit");
-            return .err_internal;
+            return failCommit(state, out_err, .err_internal, "Journal write failed during commit");
         };
     }
 
-    // Phase 2: Sync journal to disk (WAL guarantee)
+    // Phase 2: Sync journal to disk
     state.db.storage.sync() catch {
-        out_err.* = createErrorBlob(.err_internal, "Journal sync failed during commit");
-        return .err_internal;
+        return failCommit(state, out_err, .err_internal, "Journal sync failed during commit");
     };
 
     // Phase 3: Write all data blocks
     for (state.pending_writes.items) |pw| {
         var block = blocks.Block.init(.document, pw.block_id, state.sequence);
-        block.setPayload(pw.data) catch continue;
+        block.setPayload(pw.data) catch {
+            return failCommit(state, out_err, .err_internal, "Payload too large during commit");
+        };
         state.db.storage.writeBlock(pw.block_id, &block) catch {
-            out_err.* = createErrorBlob(.err_internal, "Block write failed during commit");
-            return .err_internal;
+            return failCommit(state, out_err, .err_internal, "Block write failed during commit");
         };
     }
 
     // Phase 4: Process deletions
     for (state.pending_deletes.items) |block_id| {
-        state.db.storage.freeBlock(block_id) catch continue;
+        state.db.storage.freeBlock(block_id) catch {
+            return failCommit(state, out_err, .err_internal, "Block delete failed during commit");
+        };
     }
 
     // Phase 5: Flush superblock (reflects all allocations)
     // A commit whose superblock did not reach the disk is not a commit: the
     // blocks it wrote are past the durable block_count and vanish on reopen.
     state.db.storage.flushSuperblock() catch {
-        out_err.* = createErrorBlob(.err_internal, "Superblock write failed during commit");
-        return .err_internal;
+        return failCommit(state, out_err, .err_internal, "Superblock write failed during commit");
     };
 
     // Phase 6: Final sync (all data durable)
     state.db.storage.sync() catch {
-        out_err.* = createErrorBlob(.err_internal, "Final sync failed during commit");
-        return .err_internal;
+        return failCommit(state, out_err, .err_internal, "Final sync failed during commit");
     };
 
     // Clean up transaction
@@ -530,6 +582,11 @@ pub export fn lith_update_block(
         return .err_invalid_argument;
     }
 
+    if (!isLiveDocument(state, block_id)) {
+        out_err.* = createErrorBlob(.err_not_found, "Block to update is not a live document");
+        return .err_not_found;
+    }
+
     const data_copy = global_allocator.dupe(u8, data_ptr[0..data_len]) catch {
         out_err.* = createErrorBlob(.err_out_of_memory, "Out of memory");
         return .err_out_of_memory;
@@ -584,6 +641,18 @@ pub export fn lith_delete_block(
     if (!state.is_active or state.mode != .read_write) {
         out_err.* = createErrorBlob(.err_txn_not_active, "Transaction not active or read-only");
         return .err_txn_not_active;
+    }
+
+    // Refuse now what the commit could not do: the caller learns at once,
+    // and a commit is never asked to delete something that is not there.
+    if (!isLiveDocument(state, block_id)) {
+        out_err.* = createErrorBlob(.err_not_found, "Block to delete is not a live document");
+        return .err_not_found;
+    }
+    // Freeing a block twice would link the free list to itself.
+    if (std.mem.indexOfScalar(u64, state.pending_deletes.items, block_id) != null) {
+        out_err.* = createErrorBlob(.err_invalid_argument, "Block already deleted in this transaction");
+        return .err_invalid_argument;
     }
 
     state.pending_deletes.append(global_allocator, block_id) catch {
@@ -1330,4 +1399,151 @@ test "lith_read_blocks reports a file that lost its tail while open" {
     var err2: LgBlob = LgBlob.empty();
     defer lith_blob_free(&err2);
     try std.testing.expectEqual(LgStatus.err_internal, lith_read_blocks(db, doc_type, &data2, &err2));
+}
+
+// ------------------------------------------------------------
+// Commit failure tests
+// ------------------------------------------------------------
+
+/// Open `path` fresh and commit one document through the C API. Returns the
+/// database handle and the document's block id.
+fn openWithOneDocument(path: []const u8, db: *?*LgDb) !u64 {
+    std.fs.cwd().deleteFile(path) catch {};
+    var err_blob: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, db, &err_blob));
+
+    var txn: ?*LgTxn = null;
+    try std.testing.expectEqual(LgStatus.ok, lith_txn_begin(db.*, .read_write, &txn, &err_blob));
+    const doc = "{\"name\":\"Erin\"}";
+    var applied = lith_apply(txn, doc.ptr, doc.len);
+    try std.testing.expectEqual(LgStatus.ok, applied.status);
+    lith_blob_free(&applied.data);
+    lith_blob_free(&applied.error_blob);
+    lith_blob_free(&applied.provenance);
+    try std.testing.expectEqual(LgStatus.ok, lith_txn_commit(txn, &err_blob));
+
+    // The insert reserved the first id after the superblock.
+    return 1;
+}
+
+test "delete and update refuse a block that is not a live document" {
+    const path = "test_bad_target.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    var db: ?*LgDb = null;
+    const doc_id = try openWithOneDocument(path, &db);
+    defer _ = lith_db_close(db);
+    const storage = db_registry.get(db.?).?.storage;
+    const journal_id = storage.superblock.journal_tail;
+    try std.testing.expect(journal_id != 0 and journal_id != doc_id);
+
+    var txn: ?*LgTxn = null;
+    var err: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_txn_begin(db, .read_write, &txn, &err));
+    defer _ = lith_txn_abort(txn);
+
+    const data = "overwritten";
+    // The superblock, a journal entry, and an id that was never allocated.
+    // Before the fix all of these were buffered with status ok; committing
+    // the updates wrote a document block over the superblock and over the
+    // journal entry, and the delete of a missing block was skipped silently.
+    for ([_]u64{ 0, journal_id, 9999 }) |target| {
+        try std.testing.expectEqual(LgStatus.err_not_found, lith_delete_block(txn, target, &err));
+        lith_blob_free(&err);
+        try std.testing.expectEqual(LgStatus.err_not_found, lith_update_block(txn, target, data.ptr, data.len, &err));
+        lith_blob_free(&err);
+    }
+
+    // A live document can be deleted once, not twice.
+    try std.testing.expectEqual(LgStatus.ok, lith_delete_block(txn, doc_id, &err));
+    try std.testing.expectEqual(LgStatus.err_invalid_argument, lith_delete_block(txn, doc_id, &err));
+    lith_blob_free(&err);
+}
+
+test "a delete that fails during commit fails the commit" {
+    const path = "test_delete_fault.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    var cut: usize = 0;
+    var failures: usize = 0;
+    while (true) : (cut += 1) {
+        var db: ?*LgDb = null;
+        const doc_id = try openWithOneDocument(path, &db);
+        const storage = db_registry.get(db.?).?.storage;
+
+        var txn: ?*LgTxn = null;
+        var err: LgBlob = LgBlob.empty();
+        try std.testing.expectEqual(LgStatus.ok, lith_txn_begin(db, .read_write, &txn, &err));
+        try std.testing.expectEqual(LgStatus.ok, lith_delete_block(txn, doc_id, &err));
+
+        // A transient fault: only the cut step fails. A fault that persisted
+        // would also fail the superblock flush, which already fails the commit.
+        storage.fault = .{ .steps_left = cut, .once = true };
+        const status = lith_txn_commit(txn, &err);
+        const fired = storage.fault.?.fired;
+        storage.fault = null;
+
+        if (fired) {
+            // Before the fix a cut inside freeBlock was skipped with
+            // `catch continue` and the commit returned ok.
+            try std.testing.expect(status != .ok);
+            failures += 1;
+            _ = lith_txn_abort(txn);
+        } else {
+            try std.testing.expectEqual(LgStatus.ok, status);
+            // A delete that was acknowledged has happened.
+            try std.testing.expectEqual(@intFromEnum(blocks.BlockType.free), (try storage.readBlock(doc_id)).header.block_type);
+        }
+        lith_blob_free(&err);
+        _ = lith_db_close(db);
+
+        if (!fired) break;
+    }
+    try std.testing.expect(failures > 0);
+}
+
+test "a failed commit cannot be committed again" {
+    const path = "test_commit_retry.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    std.fs.cwd().deleteFile(path) catch {};
+
+    var db: ?*LgDb = null;
+    var err: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, &db, &err));
+    defer _ = lith_db_close(db);
+    const storage = db_registry.get(db.?).?.storage;
+
+    var txn: ?*LgTxn = null;
+    try std.testing.expectEqual(LgStatus.ok, lith_txn_begin(db, .read_write, &txn, &err));
+    const doc = "{\"name\":\"Farid\"}";
+    var applied = lith_apply(txn, doc.ptr, doc.len);
+    try std.testing.expectEqual(LgStatus.ok, applied.status);
+    lith_blob_free(&applied.data);
+    lith_blob_free(&applied.error_blob);
+    lith_blob_free(&applied.provenance);
+
+    // Let the journal entry through (block write, sync, superblock write,
+    // sync), then cut.
+    storage.fault = .{ .steps_left = 4 };
+    try std.testing.expect(lith_txn_commit(txn, &err) != .ok);
+    lith_blob_free(&err);
+    try std.testing.expect(storage.fault.?.fired);
+    storage.fault = null;
+
+    const journal_after_failure = storage.superblock.journal_tail;
+    try std.testing.expect(journal_after_failure != 0);
+
+    // Before the fix this second commit succeeded and appended the same
+    // journal entry again.
+    try std.testing.expectEqual(LgStatus.err_txn_not_active, lith_txn_commit(txn, &err));
+    lith_blob_free(&err);
+    try std.testing.expectEqual(journal_after_failure, storage.superblock.journal_tail);
+
+    // Nothing more can be buffered on it either; it can only be aborted.
+    var again = lith_apply(txn, doc.ptr, doc.len);
+    try std.testing.expect(again.status != .ok);
+    lith_blob_free(&again.data);
+    lith_blob_free(&again.error_blob);
+    lith_blob_free(&again.provenance);
+    try std.testing.expectEqual(LgStatus.ok, lith_txn_abort(txn));
 }
