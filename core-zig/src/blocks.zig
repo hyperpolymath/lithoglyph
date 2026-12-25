@@ -320,13 +320,20 @@ pub const Superblock = extern struct {
             .flags = 0,
             .created_at = now,
             .last_checkpoint = now,
-            .reserved = undefined,
+            // Zeroed, not `undefined`: every byte of this struct is written to
+            // disk, and undefined bytes are whatever was on the stack.
+            .reserved = [_]u8{0} ** 3968,
         };
     }
 
     pub fn toBlock(self: *const Superblock) !Block {
         var block = Block.init(.superblock, 0, 0);
-        const bytes = std.mem.asBytes(self);
+        // Scrub the padding on every write, so a file whose superblock was
+        // written with uninitialised padding is cleaned the next time it
+        // is flushed.
+        var clean = self.*;
+        @memset(&clean.reserved, 0);
+        const bytes = std.mem.asBytes(&clean);
         try block.setPayload(bytes);
         return block;
     }
@@ -999,4 +1006,46 @@ test "readBlock does not return a block the superblock does not count" {
     const id = try storage.allocateBlock(.document);
     const fresh = try storage.readBlock(id);
     try std.testing.expectEqual(@as(usize, 0), fresh.getPayload().len);
+}
+
+/// The superblock's padding as it is on disk.
+fn rawSuperblockPadding(path: []const u8, out: *[BLOCK_SIZE]u8) ![]const u8 {
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    try std.testing.expectEqual(@as(usize, BLOCK_SIZE), try file.readAll(out));
+    return out[HEADER_SIZE + @offsetOf(Superblock, "reserved") ..];
+}
+
+test "superblock padding is written as zeros" {
+    const allocator = std.testing.allocator;
+    const path = "test_sb_padding.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    var raw: [BLOCK_SIZE]u8 = undefined;
+
+    {
+        const storage = try BlockStorage.open(allocator, path);
+        defer storage.deinit();
+    }
+    // Before the fix the padding was `undefined`: 0xAA in a debug build,
+    // stack contents in a release build.
+    try std.testing.expect(std.mem.allEqual(u8, try rawSuperblockPadding(path, &raw), 0));
+
+    // A file that already carries non-zero padding is scrubbed by the next
+    // superblock write.
+    {
+        const storage = try BlockStorage.open(allocator, path);
+        defer storage.deinit();
+        var dirty = storage.superblock;
+        @memset(&dirty.reserved, 0x5A);
+        var block = Block.init(.superblock, 0, 0);
+        try block.setPayload(std.mem.asBytes(&dirty));
+        try storage.writeBlock(0, &block);
+    }
+    try std.testing.expect(!std.mem.allEqual(u8, try rawSuperblockPadding(path, &raw), 0));
+    {
+        const storage = try BlockStorage.open(allocator, path);
+        defer storage.deinit();
+        _ = try storage.allocateBlock(.document);
+    }
+    try std.testing.expect(std.mem.allEqual(u8, try rawSuperblockPadding(path, &raw), 0));
 }
