@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Storage Format 2 — Crash Atomicity and a Whole-Block Checksum in One Format Change
+:toc:
+:toclevels: 3
+:sectnums:
+
+**Status**: PROPOSAL. Design only; no code in this change. Nothing here is
+decided until the owner rules on <<decisions>>.
+
+== Motivation
+
+Two faults in the on-disk format written by `core-zig` cannot be fixed without
+changing the format:
+
+. **A transaction is not atomic across a crash.** The journal records what was
+  done (`INSERT block_id=7 size=120`) but not the data, and nothing reads the
+  journal when a file is opened. A commit that stops part-way leaves some of
+  its documents on disk and others not, with no way to finish or undo it.
+. **The block header is not covered by the checksum.** The CRC32C covers the
+  payload only. A damaged `prev_block_id`, `block_type`, `flags` or `sequence`
+  is accepted as valid.
+
+A third fault needs the same change: there is **one superblock, overwritten in
+place**, so a torn superblock write leaves a file that cannot be opened.
+
+Each of the three alone would bump the format version. This proposal makes all
+three in one bump, so existing files are upgraded once.
+
+It also has to say how a file written by the old format is recognised, and how
+it is upgraded without ever being rewritten where it stands.
+
+== The format as it is written today
+
+This section describes what `core-zig/src/blocks.zig` and
+`core-zig/src/bridge.zig` write, read from the code, because that is what
+existing files contain. It is called *format 1* below.
+
+* One file. Fixed 4096-byte blocks: a 64-byte header and a 4032-byte payload.
+  Block `n` is at byte offset `n * 4096`.
+* Header: `magic` (`LGH\0`), `version` (u16, value 1), `block_type`,
+  `block_id`, `sequence`, `created_at`, `modified_at`, `payload_len`,
+  `checksum`, `prev_block_id`, `flags`, `reserved`.
+* `checksum` is CRC32C over the first `payload_len` bytes of the payload.
+* Block 0 is the superblock. Its payload holds `version` (u32, value 1),
+  `block_count`, `free_list_head`, `journal_head`, `journal_tail`,
+  `root_collection_id`, `flags`, `created_at`, `last_checkpoint` and padding.
+* The journal is a chain of blocks of type `0x0040` inside the same file. Each
+  holds one line of text. `prev_block_id` links an entry to the one before it;
+  `journal_tail` in the superblock names the newest. `journal_head` is the
+  first entry's block id plus the number of entries.
+* A transaction reserves a block id for each insert when the operation is
+  buffered (the id is returned to the caller at once). On commit it appends
+  one journal block per operation, then writes document blocks at their ids,
+  marks deleted blocks free, and writes the superblock.
+* A reserved id that is never written is a zero-filled block inside the file
+  (a *hole*).
+
+[[three]]
+=== Three descriptions that do not agree
+
+The repository describes the format in three places, and they differ. This
+proposal builds on the first because existing files were written by it. Which
+one is canon is an owner decision (<<d-canon>>).
+
+[cols="1,2,2,2",options="header"]
+|===
+| | `core-zig` (what files contain) | `spec/blocks.adoc`, `spec/journal.adoc` (status: PROPOSED) | `core-forth`
+
+| Journal location
+| Blocks of type `0x0040` in the database file
+| A separate file, `lith.journal`, with its own header (magic `FDBJ`)
+| A separate file with the `FDBJ` header
+
+| Journal entry
+| One line of text, no data
+| 48-byte header, then forward, inverse and provenance payloads
+| Entry buffer up to 64 KiB
+
+| Checksum covers
+| `payload_len` bytes of payload
+| "the payload bytes (64-4095)"
+| Not compared here
+
+| Superblock payload
+| `version`, `block_count`, `free_list_head`, journal pointers
+| Database UUID, journal head sequence, checkpoint sequence, counts, name
+| Not compared here
+
+| Applied marker
+| None
+| A `COMMITTED` flag set in the journal entry after it is applied
+| Not compared here
+|===
+
+== What the new format must guarantee
+
+[horizontal]
+G1 Atomic commit:: After a crash at any point, every transaction is wholly
+present or wholly absent when the file is next opened. This holds for inserts,
+updates and deletes, and for a transaction of many operations.
+G2 Honest acknowledgement:: A commit returns success only after the point at
+which G1 guarantees it is present.
+G3 Detected damage:: Any block whose bytes differ from what was written, or
+which sits at the wrong offset, fails validation. This includes the header.
+A counted block that is all zeros is damage, not a hole.
+G4 A superblock that survives its own write:: A superblock write that is torn
+or lost leaves the file openable at its previous state.
+G5 One bump:: All of the above arrive under one new format version.
+G6 Old files:: A format 1 file is recognised as such, stays readable for
+ever, and is never modified by the upgrade.
+G7 The journal keeps its purpose:: The journal remains the audit trail and
+gains what it needs to reverse and to replay.
+
+=== Failure model
+
+The design assumes:
+
+* `fsync` is honest: once it returns, what was written is on the medium.
+* A block write that is interrupted may leave any mixture of old and new
+  bytes in that block.
+* Writes not yet followed by `fsync` may be lost, in any combination.
+* A write may land at the wrong offset, and a block may later change (bit
+  rot). Both must be detected. Neither is repaired by this design, though
+  <<repair>> notes what the journal makes possible.
+
+It does not defend against a party who can write to the file and wants to
+forge a valid one. That is tamper evidence, a separate question (<<d-hash>>).
+
+== Design
+
+Each subsection states the choice, why, and the strongest alternative with the
+reason it was not chosen. Where the owner might reasonably choose the
+alternative, it is listed again under <<decisions>>.
+
+[[c-journal]]
+=== The journal carries the data
+
+**Choice.** A journal entry holds the full content needed to redo the
+operation and to undo it:
+
+* the *after-image* of the target block: its `block_type`, `flags`,
+  `prev_block_id`, `payload_len` and payload after the operation;
+* for an update or delete, the *before-image*: the same fields before it;
+* provenance bytes, when the API supplies them.
+
+This is the entry of `spec/journal.adoc` with its payloads given a fixed
+meaning: forward payload = after-image, inverse payload = before-image. The
+48-byte entry header in that spec is adopted with its length fields
+(`forward_len`, `inverse_len`, `provenance_len`, `entry_len`), so no field is
+joined to another without a length.
+
+An entry can be larger than one block (a 4032-byte payload with its
+before-image is over 8 KiB). An entry is therefore a byte string stored in
+one or more consecutive journal blocks; all but the last carry the `CHAINED`
+flag that `spec/blocks.adoc` already defines.
+
+**Why.** Redo needs the after-image; the product's promise of reversibility
+needs the before-image; and an entry that holds both makes the journal
+readable on its own, without the data blocks.
+
+**Strongest alternative: images by reference.** An insert already writes its
+document block at a new id. Its journal entry could point at that block
+instead of copying it, and the content of an insert could be recovered later
+from the before-image of the next operation on the block. Every document
+would then be stored once, not twice. It was not chosen because the journal
+would no longer stand on its own: reading the history of a block would need
+the data area, and a damaged data block would have no second copy. The cost
+of the choice is real and is the owner's to weigh (<<d-selfcontained>>).
+
+[[c-txn]]
+=== A transaction is a run of entries closed by a commit entry
+
+**Choice.** A transaction's entries are written one after another and
+followed by one *commit entry* that holds the transaction's sequence number,
+the number of entries, and a CRC32C over the entries' bytes in order, each
+preceded by its length. Entries of different transactions are never
+interleaved.
+
+**Why.** Replay has to know where a transaction starts and ends, and that all
+of it is there. `spec/journal.adoc` has no grouping: each entry stands alone.
+
+**Strongest alternative: a `txn_id` on every entry and no commit entry.** The
+last entry would carry a flag. It was not chosen because a count and a digest
+in one closing entry let replay check completeness before applying anything,
+and give the audit trail one object per transaction.
+
+**Departure from `spec/journal.adoc`.** That spec marks an entry as applied by
+setting a `COMMITTED` flag in it afterwards. That rewrites an append-only log
+in place and is itself a write that can tear. Here journal blocks are never
+rewritten; what has been applied is recorded in the superblock (<<c-commit>>).
+
+[[c-commit]]
+=== One superblock write is the commit point
+
+**Choice.** A commit runs in this order:
+
+. Write the transaction's journal blocks, entries then commit entry, at ids
+  past the superblock's `block_count`. `fsync`.
+. Write the superblock with the new `block_count`, `journal_tail` (the commit
+  entry), `committed_seq` and `free_list_head`. `fsync`. **This is the commit
+  point.** Success may be returned to the caller from here on.
+. Apply: write each after-image to its block. `fsync`.
+. `applied_seq` becomes `committed_seq`. It is written with the next
+  superblock write (the next commit, or a clean close), not by a write of its
+  own.
+
+A block past the on-disk `block_count` does not exist: it is ignored when the
+file is opened and overwritten by the next allocation. PR #91 already
+established and tested this rule for single appends. Step 1 therefore leaves
+nothing visible if the process stops before step 2.
+
+**Why.** There is exactly one write that decides, and it is the same write
+that already decides which blocks exist. Before it the transaction is absent;
+after it the transaction is present, because replay (<<c-replay>>) finishes
+step 3 from the journal.
+
+A commit costs two `fsync` calls before it is acknowledged, and a third that
+can be shared with the next commit's first.
+
+**Strongest alternative: the commit entry is the commit point** (a
+conventional write-ahead log). The superblock would be written only at
+checkpoints, and opening a file would scan forward from the last checkpoint to
+find later commits. It saves one write and one `fsync` per commit and allows
+several transactions to share one `fsync`. It was not chosen because finding
+the end of the log then depends on rules for a torn tail, which is where
+write-ahead logs most often go wrong, and because the rule from PR #91 gives
+the same guarantee with no scan. If commit throughput ever matters more than
+simplicity, this is the alternative to return to.
+
+**Strongest alternative of a different kind: copy-on-write.** Never overwrite
+a live block; write the new version elsewhere and let the superblock switch
+versions. There would be no replay at all. It was not chosen because block
+ids are public: `lith_apply` returns one and callers pass it back to update
+or delete. Copy-on-write needs a table from public id to current block,
+which is a larger change than a journal and gives the journal nothing.
+
+[[c-replay]]
+=== Replay on open
+
+**Choice.** Opening a format 2 file for writing does this:
+
+. Read both superblock slots (<<c-superblock>>). Use the valid one with the
+  higher generation. If neither is valid, refuse and report both failures.
+. Check that the file holds every block the superblock counts. If not,
+  refuse: the file has lost its tail.
+. If `committed_seq` is greater than `applied_seq`, walk the journal back from
+  `journal_tail` and collect the transactions in between. Check every journal
+  block, and each transaction's count and digest. If any of it cannot be
+  read, refuse: a committed transaction cannot be completed.
+. Apply those transactions' after-images in order. `fsync`. Write the
+  superblock with `applied_seq = committed_seq`. `fsync`.
+
+Replay is safe to repeat, and safe to interrupt and run again, because an
+after-image is a whole block state and not a change to one.
+
+Opening does not verify every block in the file; that is a separate,
+explicit check.
+
+**Strongest alternative: replay in memory, never on open.** A reader would
+overlay unapplied after-images on what it reads. Opening would then never
+write, which suits a read-only open. It was not chosen as the default because
+every reader would need the overlay. For a read-only open of a file that
+needs replay the simple rule is proposed: refuse, and say that the file must
+be opened once for writing. The overlay is the alternative if read-only
+opens of such files turn out to matter.
+
+[[c-superblock]]
+=== Two superblocks, written in turn
+
+**Choice.** A format 2 file starts with two superblock slots, at byte offsets
+0 and 4096. Each holds a `generation` number and is covered by the whole-block
+checksum. A superblock write goes to the slot with the lower generation and
+carries the higher generation plus one. A torn or lost write damages at most
+the slot being written; the other still holds the previous state.
+
+The data area starts after the two slots: block `n` (for `n` >= 1) is at byte
+offset `(n + 1) * 4096`. **Block ids do not change in an upgrade.** Id 0, the
+old superblock, is no longer a block.
+
+Proposed superblock fields: `format_version`, `generation`, database UUID
+(minted as UUIDv8), `block_count`, `free_list_head`, `journal_first`,
+`journal_tail`, `journal_entries`, `committed_seq`, `applied_seq`,
+`created_at`, a record of the file it was upgraded from (if any), and zero
+padding. `journal_head`, which today is a block id and a counter added
+together, is replaced by `journal_first` and `journal_entries`.
+
+**Why.** It is the smallest change that makes the superblock survive its own
+write, and shifting the data area keeps every public id stable.
+
+**Strongest alternative: one superblock, rebuilt from the journal if it is
+damaged.** The newest commit entry holds enough to reconstruct it. It was not
+chosen because the journal is found through the superblock; without it the
+file would have to be scanned block by block for the newest valid commit
+entry, and a scan that guesses is what this change is meant to remove.
+
+[[c-checksum]]
+=== The checksum covers the whole block
+
+**Choice.** In format 2, `checksum` is CRC32C over all 4096 bytes of the
+block with the `checksum` field itself taken as zero. The explicit check that
+`block_id` matches the offset the block was read from stays. A counted block
+that is all zeros is invalid.
+
+For that last rule to hold, a reserved id must not stay a hole: before a
+superblock write counts an id that has no block (an insert that was aborted),
+the writer puts a `FREE` block there and links it into the free list.
+
+**Why.** One rule covers the header, the payload and the unused part of the
+payload area, and is close to what `spec/blocks.adoc` already says.
+
+**Strongest alternative: a second CRC for the header in the `reserved`
+field**, leaving the payload checksum as it is. Its appeal is that it might
+not need a version bump at all: `core-zig` does not check that `reserved` is
+zero when it reads. It was not chosen because a format 1 reader would then
+accept a format 2 block whose header is damaged, which is silent acceptance
+again; because `spec/blocks.adoc` requires `reserved` to be zero; and because
+the bump is being made for atomicity anyway.
+
+[[c-infile]]
+=== The journal stays in the database file
+
+**Choice.** Journal blocks remain blocks of type `0x0040` in the one file, as
+`core-zig` writes them now.
+
+**Why.** The single superblock write then commits the journal and the block
+allocation together. One file is also one thing to copy, back up and upgrade.
+
+**Strongest alternative: a separate journal file**, which is what
+`spec/journal.adoc` and `core-forth` describe. A separate file is written
+strictly in sequence, can live on another device, and can be archived or
+shipped without the data. It was not chosen because a commit then spans two
+files, and the two can be separated or mismatched (the spec's matching UUID
+detects that but cannot repair it). This choice contradicts a PROPOSED spec
+and the Forth layer, so it is not this proposal's to make (<<d-canon>>).
+
+=== The journal is not truncated
+
+**Choice.** No part of the journal is ever removed from a format 2 file.
+
+**Why.** It is the audit trail, and `docs/lithoglyph/VERSIONING.adoc` promises
+that any journal can be replayed by any later version.
+
+**Strongest alternative: checkpoints that allow old journal segments to be
+archived to another file and removed.** `spec/journal.adoc` describes this.
+With the data carried in the journal (<<c-journal>>) every document is stored
+at least twice and every update keeps both versions, so a file grows with its
+history, not with its content. This is an owner decision (<<d-truncate>>).
+
+[[repair]]
+=== What the journal makes possible later
+
+Because the newest after-image of every block is in the journal, a data block
+that fails its checksum could be restored from it. `spec/blocks.adoc` lists
+this as `RESTORE_FROM_JOURNAL`. It is not part of this proposal; the design
+only makes sure nothing prevents it.
+
+== Recognising an old file
+
+Read the first 64 bytes. Both formats begin with a block header whose `magic`
+is `LGH\0` and whose `block_type` is `SUPERBLOCK`.
+
+[cols="2,3",options="header"]
+|===
+| What is found | Meaning
+
+| Header `version` 1, block validates under format 1 rules
+| A format 1 file.
+
+| Header `version` 2, block validates under format 2 rules
+| A format 2 file (slot A).
+
+| Offset 0 does not validate, and offset 4096 holds a valid format 2 superblock
+| A format 2 file whose slot A is damaged; slot B is used.
+
+| Anything else
+| Not recognised. Refuse to open. Do not guess.
+|===
+
+A format 1 file cannot be mistaken for a format 2 file through the second
+row: at offset 4096 it holds block 1, whose `version` is 1 and whose type is
+never `SUPERBLOCK`.
+
+The header `version` field is the authority. The superblock payload's own
+version field must agree with it or the file is refused.
+
+`spec/blocks.adoc` says the high byte of `version` is the major number and
+gives the current value as `0x0001`. Read literally that is version 0.1, and
+the next breaking version would be `0x0100`. Whether format 2 is written as
+`0x0002` or `0x0100` is listed under <<d-number>>.
+
+== Upgrading an old file
+
+=== Rules
+
+. Code that writes format 2 reads format 1 files for ever, read-only.
+. It never writes to a format 1 file. Not to upgrade it, not to repair it.
+. An upgrade writes a **new** file and leaves the old one exactly as it was.
+  There is no upgrade "in place". If the source and destination are the same
+  path the upgrade is refused.
+
+=== Steps
+
+. Open the old file read-only and take an exclusive lock on it. (No code
+  takes a file lock today; two processes can open and write the same file.
+  The upgrade needs one, and so does ordinary opening for writing.)
+. Check free space: the new file needs the size of the old one, plus one
+  block, plus the journal space for the upgrade record. Refuse if it is not
+  there.
+. Read and check every counted block under format 1 rules. Classify what is
+  found (<<short>>, <<holes>>). If any block is damaged, stop and report;
+  continuing past damage needs an explicit instruction from the operator,
+  and the result is marked as salvaged.
+. Write the new file under a temporary name in the destination directory:
+  two superblock slots, then every block re-encoded with a format 2 header
+  and checksum. `block_id`, `block_type`, `flags`, `sequence`, both
+  timestamps, `prev_block_id` and the payload are carried over unchanged.
+. Carry the old journal over as it is: each text entry becomes a *legacy*
+  journal entry holding the original text, in the original order.
+. Append one upgrade transaction to the new journal. It records the old
+  file's size, its `block_count`, a SHA-256 of its bytes, the tool version,
+  and every anomaly found in step 3.
+. `fsync` the new file and its directory. Read the new file back in full and
+  compare it with the old: same ids, same types, same payloads.
+. Rename the temporary file to the destination. The old file is still there.
+  Retiring it is the operator's act, not the tool's.
+
+If the upgrade is interrupted, the temporary file is discarded and the
+upgrade is run again. The old file was never touched.
+
+=== What the old journal can and cannot do after an upgrade
+
+Legacy entries keep the audit trail: what was done to which block, in what
+order. They hold no data, so they cannot be replayed to rebuild documents and
+cannot be reversed. `VERSIONING.adoc` promises that any journal written by any
+version can be replayed by a later one. For format 1 journals that promise
+cannot be met by any design, because the data was never written to them. How
+the promise should be reworded is an owner decision (<<d-upgrade>>).
+
+[[short]]
+=== The database that older code left "short"
+
+Code before PR #91 could leave a file whose superblock counts more blocks
+than the file holds, with nothing lost. Two ways:
+
+* An insert reserved an id, the transaction was aborted, and a later commit
+  with nothing to write flushed the superblock.
+* A journal append wrote the superblock with the higher `block_count` before
+  the block itself, and the process stopped between the two writes.
+
+Since PR #91, `open` refuses any file shorter than its `block_count`, because
+at that point it cannot tell these files from one that has really lost its
+tail. The upgrade can tell, from one property of how format 1 was written:
+
+[quote]
+Every block a committed transaction wrote has a lower id than that
+transaction's last journal block, because insert ids are reserved before the
+commit appends its journal entries, and updates and deletes touch existing
+blocks.
+
+So `journal_tail`, the newest journal entry, is the highest id that any
+commit ever wrote. Everything above it was reserved or in flight, never
+committed.
+
+[cols="2,3",options="header"]
+|===
+| Condition | Verdict
+
+| The file holds every block up to and including `journal_tail`, each of
+  them validates, and the journal chain from `journal_tail` reaches its start
+  with `journal_head` equal to the first entry's id plus the number of entries
+| **Short but whole.** The missing ids were never committed. Upgrade
+  proceeds; the missing ids become `FREE` blocks; the upgrade record says so.
+
+| `journal_tail` is 0 (nothing was ever committed) and the superblock
+  validates
+| **Short but whole**, by the same argument.
+
+| The file ends at or before `journal_tail`
+| **Damage.** A committed journal block is gone. Refuse.
+
+| The file is not a whole number of blocks long, and the partial block lies
+  at or below `journal_tail`
+| **Damage.** Refuse.
+|===
+
+Limits of the test, stated plainly:
+
+* It holds for files written through the bridge's transaction path. A file
+  written by something that called the block layer directly and never
+  appended a journal entry gives the test nothing to go on.
+* It trusts the superblock. The superblock's payload is covered by the format
+  1 checksum, so damage to `journal_tail` is detected, but there is only one
+  copy.
+* The same test could let today's `open` accept these files instead of
+  refusing them. That is a change to PR #91's behaviour and is left to the
+  owner (<<d-short>>).
+
+[[holes]]
+=== Holes below the journal tail
+
+A zero-filled block at an id below `journal_tail` is either an id reserved by
+a transaction that was aborted, or a block that has been zeroed by damage.
+Format 1 cannot tell them apart from the block alone. The upgrade checks the
+old journal:
+
+* No entry names the id: it was never committed. It becomes a `FREE` block.
+* An `INSERT` names the id and no later `DELETE` does: a document was
+  journalled and its block is empty. Either the commit stopped after its
+  journal entry and before its data (the transaction was never acknowledged),
+  or the block was lost afterwards. These cannot be told apart. The upgrade
+  reports the id as a *suspected loss* and stops unless told to continue.
+
+== How this would be tested
+
+Not a proof plan; the estate's proof policy names verifiers for Rust, Ada,
+APIs and theory, and none for Zig storage code. That gap is noted under
+<<d-verify>>.
+
+* The fault hook added in PR #91 stops a sequence of writes at any step and
+  can leave a half-written block. Every commit, every replay and the upgrade
+  would be cut at every step and reopened, as the append and commit tests do
+  now. Replay would also be cut during replay.
+* Torn superblock: tear each slot in turn; the other must open.
+* Header damage: flip each header byte of a block in turn; every one must
+  fail validation.
+* Golden files: a format 1 file of each kind in <<short>> and <<holes>>, kept
+  under `test-vectors/`, each with its expected verdict.
+* An upgraded file compared block for block with its source.
+
+[[decisions]]
+== Decisions only the owner can make
+
+Each has a recommendation unless it says otherwise. Where one is given, the
+recommended arm is also the one this proposal judges most elegant in the long
+term.
+
+[[d-canon]]
+=== Which description of the format is canon
+
+`core-zig`, the PROPOSED specs and `core-forth` disagree (<<three>>). This
+proposal keeps the journal in the database file; the specs and the Forth
+layer put it in a separate file. Either the specs and Forth follow, or this
+design is redone for two files. No recommendation: this crosses a boundary
+between components.
+
+[[d-selfcontained]]
+=== Whether the journal carries the data or points at it
+
+Recommended: carry it (<<c-journal>>). Cost: every document is stored twice,
+and every update keeps both versions.
+
+[[d-truncate]]
+=== Whether the journal is ever truncated or archived
+
+Recommended: never, in this format. Cost: files grow with history. An archive
+design can come later without another format change only if it is allowed for
+now, so a ruling is needed before implementation.
+
+[[d-hash]]
+=== Integrity only, or tamper evidence too
+
+CRC32C detects accidents, not forgery. Recommended: CRC32C for blocks, and 32
+bytes reserved in the commit entry for a hash that chains each transaction to
+the one before, left zero until the owner decides. Reserving it now is what
+keeps this to one bump.
+
+[[d-upgrade]]
+=== Explicit upgrade, or automatic on first write
+
+`VERSIONING.adoc` says automatic, with a backup. Recommended: explicit only,
+writing a new file, because an automatic upgrade still has to put a second
+file somewhere and the operator should choose where. Also needed: new wording
+for the journal replay promise, which format 1 journals cannot meet.
+
+[[d-short]]
+=== The "short" old databases
+
+Recommended: the upgrade accepts them under the test in <<short>> and records
+that it did. Separately: should today's `open` apply the same test instead of
+refusing them?
+
+[[d-number]]
+=== The version number
+
+`0x0002`, or `0x0100` as the high-byte rule in `spec/blocks.adoc` implies?
+Recommended: `0x0002`, and correct the spec's wording, because `0x0001` is
+what every existing file carries.
+
+[[d-provenance]]
+=== Provenance
+
+`spec/journal.adoc` requires an actor and a non-empty rationale on every
+entry. The C API has no way to pass them. Recommended: the entry has the
+field, empty is permitted for now, and the API question is settled
+separately.
+
+[[d-status]]
+=== A status code for damaged data
+
+The bridge reports damage as `err_internal` because its `LgStatus` has nothing
+closer. Adding one changes the C interface. Carried over from PR #91; no new
+recommendation.
+
+[[d-verify]]
+=== Who implements it, and what counts as evidence
+
+Which layer implements format 2 first (the Zig bridge, or Forth as the stated
+source of the constants), and what counts as evidence for G1 to G4 beyond the
+cut-at-every-step tests, given that the proof policy names no verifier for
+this code. No recommendation.
