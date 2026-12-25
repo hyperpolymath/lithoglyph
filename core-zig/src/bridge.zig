@@ -188,6 +188,7 @@ pub export fn lith_db_open(
             error.OutOfMemory => "Out of memory",
             error.FileNotFound => "Database not found",
             error.InvalidDatabase => "Invalid database format",
+            error.TruncatedDatabase => "Database file is shorter than its superblock says",
             else => "Failed to open database",
         };
         out_err.* = createErrorBlob(.err_internal, msg);
@@ -346,7 +347,10 @@ pub export fn lith_txn_commit(txn: ?*LgTxn, out_err: *LgBlob) LgStatus {
     }
 
     // Phase 2: Sync journal to disk (WAL guarantee)
-    state.db.storage.file.sync() catch {};
+    state.db.storage.sync() catch {
+        out_err.* = createErrorBlob(.err_internal, "Journal sync failed during commit");
+        return .err_internal;
+    };
 
     // Phase 3: Write all data blocks
     for (state.pending_writes.items) |pw| {
@@ -364,10 +368,18 @@ pub export fn lith_txn_commit(txn: ?*LgTxn, out_err: *LgBlob) LgStatus {
     }
 
     // Phase 5: Flush superblock (reflects all allocations)
-    state.db.storage.flushSuperblock() catch {};
+    // A commit whose superblock did not reach the disk is not a commit: the
+    // blocks it wrote are past the durable block_count and vanish on reopen.
+    state.db.storage.flushSuperblock() catch {
+        out_err.* = createErrorBlob(.err_internal, "Superblock write failed during commit");
+        return .err_internal;
+    };
 
     // Phase 6: Final sync (all data durable)
-    state.db.storage.file.sync() catch {};
+    state.db.storage.sync() catch {
+        out_err.* = createErrorBlob(.err_internal, "Final sync failed during commit");
+        return .err_internal;
+    };
 
     // Clean up transaction
     state.deinitPending();
@@ -614,7 +626,22 @@ pub export fn lith_read_blocks(
     var first = true;
     var block_id: u64 = 1;
     while (block_id < state.storage.superblock.block_count) : (block_id += 1) {
-        const block = state.storage.readBlock(block_id) catch continue;
+        const block = state.storage.readBlock(block_id) catch |err| switch (err) {
+            // A reserved id that was never written (aborted or uncommitted
+            // transaction) is a hole, not data: it reads back as all zeros.
+            // The file always holds every counted block, so a short read
+            // (InvalidBlock) here means the file lost its tail while open.
+            error.UnwrittenBlock => continue,
+            // Anything else is a written block that cannot be read. Skipping
+            // it would hand back a result that looks complete and is not.
+            else => {
+                var msg_buf: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "Scan incomplete: block {d} unreadable ({s})", .{ block_id, @errorName(err) }) catch "Scan incomplete: unreadable block";
+                out_data.* = LgBlob.empty();
+                out_err.* = createErrorBlob(.err_internal, msg);
+                return .err_internal;
+            },
+        };
 
         // Filter by type and skip deleted blocks
         if (block.header.block_type != block_type) continue;
@@ -711,6 +738,8 @@ pub export fn lith_render_block(
         const msg = switch (err) {
             error.InvalidBlock => "Block not found or invalid",
             error.ChecksumMismatch => "Block checksum mismatch",
+            error.MisdirectedBlock => "Block stored at the wrong offset",
+            error.UnwrittenBlock => "Block was never written",
             else => "Failed to read block",
         };
         out_err.* = createErrorBlob(.err_internal, msg);
@@ -1144,4 +1173,161 @@ test "registered verifier controls the verdict and failures propagate" {
     try std.testing.expectEqual(LgStatus.err_invalid_argument, lith_proof_verify(bad.ptr, bad.len, &valid, &err));
     try std.testing.expect(!valid);
     try std.testing.expect(err.len > 0);
+}
+
+test "lith_read_blocks reports a damaged block instead of skipping it" {
+    const path = "test_scan_damaged.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    var db: ?*LgDb = null;
+    var err_blob: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, &db, &err_blob));
+    defer _ = lith_db_close(db);
+
+    const storage = db_registry.get(db.?).?.storage;
+    const doc_type = @intFromEnum(blocks.BlockType.document);
+
+    const a = try storage.allocateBlock(.document);
+    var block_a = try storage.readBlock(a);
+    try block_a.setPayload("document A");
+    try storage.writeBlock(a, &block_a);
+
+    // A reserved id that is never written leaves a hole; that is not damage.
+    _ = storage.reserveBlockId();
+
+    const b = try storage.allocateBlock(.document);
+    var block_b = try storage.readBlock(b);
+    try block_b.setPayload("document B");
+    try storage.writeBlock(b, &block_b);
+
+    var data: LgBlob = LgBlob.empty();
+    var err: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_read_blocks(db, doc_type, &data, &err));
+    lith_blob_free(&data);
+    lith_blob_free(&err);
+
+    // Flip one payload byte of block A on disk: its checksum no longer matches.
+    try storage.file.seekTo(a * blocks.BLOCK_SIZE + blocks.HEADER_SIZE);
+    try storage.file.writeAll("X");
+
+    // Before the fix this returned .ok with only document B in the array.
+    var data2: LgBlob = LgBlob.empty();
+    var err2: LgBlob = LgBlob.empty();
+    defer lith_blob_free(&err2);
+    try std.testing.expectEqual(LgStatus.err_internal, lith_read_blocks(db, doc_type, &data2, &err2));
+}
+
+test "lith_txn_commit reports every failed write or sync" {
+    const path = "test_commit_fault.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    const doc = "{\"name\":\"Dana\"}";
+    const doc_type = @intFromEnum(blocks.BlockType.document);
+
+    // Cut the commit at each disk step in turn. A commit that did not
+    // complete must never return ok.
+    var cut: usize = 0;
+    var failures: usize = 0;
+    while (true) : (cut += 1) {
+        std.fs.cwd().deleteFile(path) catch {};
+
+        var db: ?*LgDb = null;
+        var err_blob: LgBlob = LgBlob.empty();
+        try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, &db, &err_blob));
+
+        var txn: ?*LgTxn = null;
+        var txn_err: LgBlob = LgBlob.empty();
+        try std.testing.expectEqual(LgStatus.ok, lith_txn_begin(db, .read_write, &txn, &txn_err));
+
+        var applied = lith_apply(txn, doc.ptr, doc.len);
+        try std.testing.expectEqual(LgStatus.ok, applied.status);
+        lith_blob_free(&applied.data);
+        lith_blob_free(&applied.error_blob);
+        lith_blob_free(&applied.provenance);
+
+        const storage = db_registry.get(db.?).?.storage;
+        storage.fault = .{ .steps_left = cut };
+
+        var commit_err: LgBlob = LgBlob.empty();
+        const status = lith_txn_commit(txn, &commit_err);
+        const fired = storage.fault.?.fired;
+        storage.fault = null;
+
+        if (fired) {
+            // Before the fix a cut on the superblock flush or on either
+            // sync still returned ok here.
+            try std.testing.expect(status != .ok);
+            try std.testing.expect(commit_err.len > 0);
+            failures += 1;
+            _ = lith_txn_abort(txn);
+        } else {
+            try std.testing.expectEqual(LgStatus.ok, status);
+        }
+        lith_blob_free(&commit_err);
+        _ = lith_db_close(db);
+
+        // Whatever the cut left behind opens and scans without error, and a
+        // commit that returned ok is readable.
+        var db2: ?*LgDb = null;
+        try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, &db2, &err_blob));
+        var data: LgBlob = LgBlob.empty();
+        var scan_err: LgBlob = LgBlob.empty();
+        try std.testing.expectEqual(LgStatus.ok, lith_read_blocks(db2, doc_type, &data, &scan_err));
+        if (!fired) {
+            try std.testing.expect(std.mem.indexOf(u8, data.ptr.?[0..data.len], "Dana") != null);
+        }
+        lith_blob_free(&data);
+        lith_blob_free(&scan_err);
+        _ = lith_db_close(db2);
+
+        if (!fired) break;
+    }
+    try std.testing.expect(failures > 0);
+}
+
+test "lith_read_blocks reports a file that lost its tail while open" {
+    const path = "test_scan_truncated.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    const doc_type = @intFromEnum(blocks.BlockType.document);
+
+    var db: ?*LgDb = null;
+    var err_blob: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, &db, &err_blob));
+    defer _ = lith_db_close(db);
+
+    const storage = db_registry.get(db.?).?.storage;
+    for ([_][]const u8{ "document A", "document B" }) |text| {
+        const id = try storage.allocateBlock(.document);
+        var block = try storage.readBlock(id);
+        try block.setPayload(text);
+        try storage.writeBlock(id, &block);
+    }
+
+    // An open transaction with a pending insert holds a reserved id that is
+    // not on disk yet. That is not damage and must not fail the scan.
+    var txn: ?*LgTxn = null;
+    var txn_err: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_txn_begin(db, .read_write, &txn, &txn_err));
+    const doc = "pending";
+    var applied = lith_apply(txn, doc.ptr, doc.len);
+    try std.testing.expectEqual(LgStatus.ok, applied.status);
+    lith_blob_free(&applied.data);
+    lith_blob_free(&applied.error_blob);
+    lith_blob_free(&applied.provenance);
+
+    var data: LgBlob = LgBlob.empty();
+    var err: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_read_blocks(db, doc_type, &data, &err));
+    try std.testing.expect(std.mem.indexOf(u8, data.ptr.?[0..data.len], "document B") != null);
+    lith_blob_free(&data);
+    lith_blob_free(&err);
+    _ = lith_txn_abort(txn);
+
+    // Drop the last block from the file behind the open handle.
+    try storage.file.setEndPos(try storage.file.getEndPos() - blocks.BLOCK_SIZE);
+
+    // Before the fix this returned ok with only document A.
+    var data2: LgBlob = LgBlob.empty();
+    var err2: LgBlob = LgBlob.empty();
+    defer lith_blob_free(&err2);
+    try std.testing.expectEqual(LgStatus.err_internal, lith_read_blocks(db, doc_type, &data2, &err2));
 }
