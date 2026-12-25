@@ -428,7 +428,17 @@ pub const BlockStorage = struct {
             return error.InvalidBlock;
         }
 
-        return try Block.fromBytes(&bytes);
+        const block = try Block.fromBytes(&bytes);
+
+        // The CRC32C covers the payload only, so a block that is intact but
+        // sits at the wrong offset (a misdirected or stale write) passes
+        // validate(). Every writer stores the block at block_id * BLOCK_SIZE,
+        // so a header that names another block is damage, not data.
+        if (block.header.block_id != block_id) {
+            return error.MisdirectedBlock;
+        }
+
+        return block;
     }
 
     /// Write a block by ID
@@ -630,4 +640,34 @@ test "journal append" {
     // Verify linkage
     const block2 = try storage.readBlock(j2);
     try std.testing.expectEqual(j1, block2.header.prev_block_id);
+}
+
+test "readBlock rejects a block stored at the wrong offset" {
+    const allocator = std.testing.allocator;
+    const path = "test_misdirected.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    const storage = try BlockStorage.open(allocator, path);
+    defer storage.deinit();
+
+    const a = try storage.allocateBlock(.document);
+    const b = try storage.allocateBlock(.document);
+
+    var block_a = try storage.readBlock(a);
+    try block_a.setPayload("document A");
+    try storage.writeBlock(a, &block_a);
+
+    var block_b = try storage.readBlock(b);
+    try block_b.setPayload("document B");
+    try storage.writeBlock(b, &block_b);
+
+    // Misdirected write: block A's bytes, checksum intact, land on B's slot.
+    try storage.writeBlock(b, &block_a);
+
+    // Before the fix this returned "document A" as the content of block B.
+    try std.testing.expectError(error.MisdirectedBlock, storage.readBlock(b));
+
+    // The correctly placed block is still readable.
+    const again = try storage.readBlock(a);
+    try std.testing.expectEqualSlices(u8, "document A", again.getPayload());
 }
