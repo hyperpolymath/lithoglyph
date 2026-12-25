@@ -664,6 +664,89 @@ pub export fn lith_delete_block(
     return .ok;
 }
 
+/// Where and why a scan stopped, for the error message.
+const ScanFailure = struct {
+    block_id: u64 = 0,
+    cause: anyerror = error.Unexpected,
+};
+
+/// Build the JSON array `lith_read_blocks` returns: every live block of
+/// `block_type`, as `{"block_id":N,"size":S,"data":"..."}`.
+///
+/// Returns the whole array or an error, never part of one. An unreadable
+/// block is `error.UnreadableBlock` with the details in `failure`; a failed
+/// allocation is `error.OutOfMemory`. The caller owns the returned slice.
+fn scanBlocksJson(
+    allocator: std.mem.Allocator,
+    storage: *blocks.BlockStorage,
+    block_type: u16,
+    failure: *ScanFailure,
+) error{ OutOfMemory, UnreadableBlock }![]u8 {
+    var result: std.ArrayList(u8) = .{};
+    errdefer result.deinit(allocator);
+
+    try result.appendSlice(allocator, "[");
+
+    var first = true;
+    var block_id: u64 = 1;
+    while (block_id < storage.superblock.block_count) : (block_id += 1) {
+        const block = storage.readBlock(block_id) catch |err| switch (err) {
+            // A reserved id that was never written (aborted or uncommitted
+            // transaction) is a hole, not data: it reads back as all zeros.
+            // The file always holds every counted block, so a short read
+            // (InvalidBlock) here means the file lost its tail while open.
+            error.UnwrittenBlock => continue,
+            // Anything else is a written block that cannot be read. Skipping
+            // it would hand back a result that looks complete and is not.
+            else => {
+                failure.* = .{ .block_id = block_id, .cause = err };
+                return error.UnreadableBlock;
+            },
+        };
+
+        // Filter by type and skip deleted blocks
+        if (block.header.block_type != block_type) continue;
+        if (block.header.flags & 0x08 != 0) continue; // FLAG_DELETED
+
+        if (!first) {
+            try result.appendSlice(allocator, ",");
+        }
+        first = false;
+
+        // Start JSON object. 80 bytes hold the fixed text and two u64s.
+        var header_buf: [80]u8 = undefined;
+        const header_str = std.fmt.bufPrint(&header_buf,
+            \\{{"block_id":{d},"size":{d},"data":
+        , .{ block.header.block_id, block.header.payload_len }) catch unreachable;
+        try result.appendSlice(allocator, header_str);
+
+        // Include payload as JSON-escaped string
+        try result.appendSlice(allocator, "\"");
+        for (block.getPayload()) |byte| {
+            switch (byte) {
+                '"' => try result.appendSlice(allocator, "\\\""),
+                '\\' => try result.appendSlice(allocator, "\\\\"),
+                '\n' => try result.appendSlice(allocator, "\\n"),
+                '\r' => try result.appendSlice(allocator, "\\r"),
+                '\t' => try result.appendSlice(allocator, "\\t"),
+                else => {
+                    if (byte >= 0x20 and byte < 0x7F) {
+                        try result.append(allocator, byte);
+                    } else {
+                        var hex_buf: [6]u8 = undefined;
+                        const hex_str = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{byte}) catch unreachable;
+                        try result.appendSlice(allocator, hex_str);
+                    }
+                },
+            }
+        }
+        try result.appendSlice(allocator, "\"}");
+    }
+
+    try result.appendSlice(allocator, "]");
+    return result.toOwnedSlice(allocator);
+}
+
 /// Read all blocks of a given type (full scan for PoC)
 /// Returns JSON array of objects with block_id and data fields.
 pub export fn lith_read_blocks(
@@ -683,86 +766,21 @@ pub export fn lith_read_blocks(
         return .err_invalid_argument;
     };
 
-    // Build JSON array by scanning all blocks
-    var result: std.ArrayList(u8) = .{};
-    defer result.deinit(global_allocator);
-
-    result.appendSlice(global_allocator, "[") catch {
-        out_err.* = createErrorBlob(.err_out_of_memory, "Out of memory");
-        return .err_out_of_memory;
-    };
-
-    var first = true;
-    var block_id: u64 = 1;
-    while (block_id < state.storage.superblock.block_count) : (block_id += 1) {
-        const block = state.storage.readBlock(block_id) catch |err| switch (err) {
-            // A reserved id that was never written (aborted or uncommitted
-            // transaction) is a hole, not data: it reads back as all zeros.
-            // The file always holds every counted block, so a short read
-            // (InvalidBlock) here means the file lost its tail while open.
-            error.UnwrittenBlock => continue,
-            // Anything else is a written block that cannot be read. Skipping
-            // it would hand back a result that looks complete and is not.
-            else => {
+    var failure: ScanFailure = .{};
+    const result_data = scanBlocksJson(global_allocator, state.storage, block_type, &failure) catch |err| {
+        out_data.* = LgBlob.empty();
+        switch (err) {
+            error.OutOfMemory => {
+                out_err.* = createErrorBlob(.err_out_of_memory, "Out of memory");
+                return .err_out_of_memory;
+            },
+            error.UnreadableBlock => {
                 var msg_buf: [96]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "Scan incomplete: block {d} unreadable ({s})", .{ block_id, @errorName(err) }) catch "Scan incomplete: unreadable block";
-                out_data.* = LgBlob.empty();
+                const msg = std.fmt.bufPrint(&msg_buf, "Scan incomplete: block {d} unreadable ({s})", .{ failure.block_id, @errorName(failure.cause) }) catch "Scan incomplete: unreadable block";
                 out_err.* = createErrorBlob(.err_internal, msg);
                 return .err_internal;
             },
-        };
-
-        // Filter by type and skip deleted blocks
-        if (block.header.block_type != block_type) continue;
-        if (block.header.flags & 0x08 != 0) continue; // FLAG_DELETED
-
-        if (!first) {
-            result.appendSlice(global_allocator, ",") catch continue;
         }
-        first = false;
-
-        // Format as JSON object with block_id and raw payload
-        const payload = block.getPayload();
-
-        // Start JSON object
-        var header_buf: [80]u8 = undefined;
-        const header_str = std.fmt.bufPrint(&header_buf,
-            \\{{"block_id":{d},"size":{d},"data":
-        , .{ block.header.block_id, block.header.payload_len }) catch continue;
-
-        result.appendSlice(global_allocator, header_str) catch continue;
-
-        // Include payload as JSON-escaped string
-        result.appendSlice(global_allocator, "\"") catch continue;
-        for (payload) |byte| {
-            switch (byte) {
-                '"' => result.appendSlice(global_allocator, "\\\"") catch continue,
-                '\\' => result.appendSlice(global_allocator, "\\\\") catch continue,
-                '\n' => result.appendSlice(global_allocator, "\\n") catch continue,
-                '\r' => result.appendSlice(global_allocator, "\\r") catch continue,
-                '\t' => result.appendSlice(global_allocator, "\\t") catch continue,
-                else => {
-                    if (byte >= 0x20 and byte < 0x7F) {
-                        result.append(global_allocator, byte) catch continue;
-                    } else {
-                        var hex_buf: [6]u8 = undefined;
-                        const hex_str = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{byte}) catch continue;
-                        result.appendSlice(global_allocator, hex_str) catch continue;
-                    }
-                },
-            }
-        }
-        result.appendSlice(global_allocator, "\"}") catch continue;
-    }
-
-    result.appendSlice(global_allocator, "]") catch {
-        out_err.* = createErrorBlob(.err_out_of_memory, "Out of memory");
-        return .err_out_of_memory;
-    };
-
-    const result_data = global_allocator.dupe(u8, result.items) catch {
-        out_err.* = createErrorBlob(.err_out_of_memory, "Out of memory");
-        return .err_out_of_memory;
     };
 
     out_data.* = LgBlob.fromSlice(result_data);
@@ -1546,4 +1564,134 @@ test "a failed commit cannot be committed again" {
     lith_blob_free(&again.error_blob);
     lith_blob_free(&again.provenance);
     try std.testing.expectEqual(LgStatus.ok, lith_txn_abort(txn));
+}
+
+/// Test allocator that refuses any single request larger than `max` bytes
+/// and passes the rest on. Models memory that is short rather than gone: a
+/// large growth fails while a later, smaller request succeeds.
+const CappedAllocator = struct {
+    child: std.mem.Allocator,
+    max: usize,
+    refused: bool = false,
+
+    fn allocator(self: *CappedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (len > self.max) {
+            self.refused = true;
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > self.max) {
+            self.refused = true;
+            return false;
+        }
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > self.max) {
+            self.refused = true;
+            return null;
+        }
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "the scan returns the whole array or out-of-memory, never part of one" {
+    const path = "test_scan_oom.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    std.fs.cwd().deleteFile(path) catch {};
+    const doc_type = @intFromEnum(blocks.BlockType.document);
+
+    const storage = try blocks.BlockStorage.open(std.testing.allocator, path);
+    defer storage.deinit();
+
+    // Enough documents, with characters that need escaping, for the array to
+    // grow through several allocations.
+    var n: usize = 0;
+    while (n < 12) : (n += 1) {
+        const id = try storage.allocateBlock(.document);
+        var block = try storage.readBlock(id);
+        var text: [200]u8 = undefined;
+        @memset(&text, 'x');
+        text[0] = '"';
+        text[1] = '\n';
+        text[2] = 0x01;
+        text[3] = @intCast('a' + n);
+        try block.setPayload(&text);
+        try storage.writeBlock(id, &block);
+    }
+
+    var failure: ScanFailure = .{};
+    const whole = try scanBlocksJson(std.testing.allocator, storage, doc_type, &failure);
+    defer std.testing.allocator.free(whole);
+    try std.testing.expect(whole.len > 12 * 200);
+
+    // Memory that runs out for good: fail from each allocation onward.
+    var fail_at: usize = 0;
+    var refused: usize = 0;
+    while (true) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_at });
+        if (scanBlocksJson(failing.allocator(), storage, doc_type, &failure)) |got| {
+            defer failing.allocator().free(got);
+            try std.testing.expectEqualSlices(u8, whole, got);
+            if (!failing.has_induced_failure) break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            refused += 1;
+        }
+    }
+    try std.testing.expect(refused > 0);
+
+    // Memory that is short: a growth of the array is refused while smaller
+    // requests still succeed. Before the fix a refused append was skipped
+    // with `catch continue`; when the array had one byte to spare, the
+    // two-byte appends failed, the closing "]" fitted, the final copy
+    // succeeded, and a cut-off array came back as success.
+    //
+    // One block of quote characters, each escaped to two bytes, at every
+    // length and every cap, so that every amount of spare room occurs. It has
+    // its own block type so the scan returns it alone.
+    const quotes_id = try storage.allocateBlock(.schema);
+    const quotes_type = @intFromEnum(blocks.BlockType.schema);
+    var short: usize = 0;
+    var len: usize = 1;
+    while (len <= 120) : (len += 1) {
+        var quotes: [120]u8 = undefined;
+        @memset(&quotes, '"');
+        var block = try storage.readBlock(quotes_id);
+        try block.setPayload(quotes[0..len]);
+        try storage.writeBlock(quotes_id, &block);
+
+        const want = try scanBlocksJson(std.testing.allocator, storage, quotes_type, &failure);
+        defer std.testing.allocator.free(want);
+
+        var max: usize = 1;
+        while (max <= want.len * 2) : (max += 1) {
+            var capped = CappedAllocator{ .child = std.testing.allocator, .max = max };
+            if (scanBlocksJson(capped.allocator(), storage, quotes_type, &failure)) |got| {
+                defer capped.allocator().free(got);
+                try std.testing.expectEqualSlices(u8, want, got);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(capped.refused);
+                short += 1;
+            }
+        }
+    }
+    try std.testing.expect(short > 0);
 }
