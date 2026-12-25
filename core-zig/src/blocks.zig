@@ -353,6 +353,10 @@ pub const BlockStorage = struct {
     superblock: Superblock,
     path: []const u8,
     is_open: bool,
+    /// block_count as last written to disk. Ids from here up to the
+    /// in-memory block_count are reserved (see `reserveBlockId`) and not
+    /// yet counted by any superblock on disk.
+    durable_block_count: u64,
     /// Test hook: cut the process off part-way through a sequence of writes.
     /// Null in normal use. See `step`.
     fault: ?Fault = null,
@@ -401,6 +405,7 @@ pub const BlockStorage = struct {
                     .superblock = sb,
                     .path = try allocator.dupe(u8, path),
                     .is_open = true,
+                    .durable_block_count = sb.block_count,
                 };
                 return storage;
             }
@@ -418,12 +423,22 @@ pub const BlockStorage = struct {
         const sb_block = try Block.fromBytes(&sb_bytes);
         const sb = try Superblock.fromBlock(&sb_block);
 
+        // The file must hold every block the superblock counts. A shorter
+        // file has lost its tail; opening it anyway would make the missing
+        // blocks look as if they had never been written.
+        const need = std.math.mul(u64, sb.block_count, BLOCK_SIZE) catch return error.InvalidDatabase;
+        if (sb.block_count == 0) return error.InvalidDatabase;
+        if (try file.getEndPos() < need) {
+            return error.TruncatedDatabase;
+        }
+
         storage.* = .{
             .allocator = allocator,
             .file = file,
             .superblock = sb,
             .path = try allocator.dupe(u8, path),
             .is_open = true,
+            .durable_block_count = sb.block_count,
         };
 
         return storage;
@@ -445,6 +460,18 @@ pub const BlockStorage = struct {
 
     /// Read a block by ID
     pub fn readBlock(self: *BlockStorage, block_id: u64) !Block {
+        // A block past block_count does not exist, whatever bytes the file
+        // holds there: it may be the remains of a write that was cut before
+        // its superblock (see `commitSuperblock`).
+        if (block_id >= self.superblock.block_count) {
+            return error.InvalidBlock;
+        }
+        // Reserved by a transaction and not yet on disk: a hole, as it will
+        // be once a superblock counts it.
+        if (block_id >= self.durable_block_count) {
+            return error.UnwrittenBlock;
+        }
+
         const offset = block_id * BLOCK_SIZE;
         try self.file.seekTo(offset);
 
@@ -517,6 +544,7 @@ pub const BlockStorage = struct {
         const sb_block = try next.toBlock();
         try self.writeBlock(0, &sb_block);
         self.superblock = next;
+        self.durable_block_count = next.block_count;
     }
 
     /// Allocate a new block (writes to disk immediately)
@@ -913,4 +941,62 @@ test "block allocation cut at every step leaves a consistent file" {
         if (!fired) break;
     }
     try std.testing.expect(absent_seen);
+}
+
+test "open rejects a file shorter than its superblock says" {
+    const allocator = std.testing.allocator;
+    const path = "test_truncated.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    // Cut the tail off by a whole block, then by part of one.
+    for ([_]u64{ BLOCK_SIZE, 100 }) |lost| {
+        std.fs.cwd().deleteFile(path) catch {};
+        {
+            const storage = try BlockStorage.open(allocator, path);
+            defer storage.deinit();
+            for ([_][]const u8{ "document A", "document B" }) |text| {
+                const id = try storage.allocateBlock(.document);
+                var block = try storage.readBlock(id);
+                try block.setPayload(text);
+                try storage.writeBlock(id, &block);
+            }
+        }
+        {
+            const file = try std.fs.cwd().openFile(path, .{ .mode = .read_write });
+            defer file.close();
+            try file.setEndPos(try file.getEndPos() - lost);
+        }
+
+        // Before the fix this opened, and block B looked unwritten.
+        try std.testing.expectError(error.TruncatedDatabase, BlockStorage.open(allocator, path));
+    }
+}
+
+test "readBlock does not return a block the superblock does not count" {
+    const allocator = std.testing.allocator;
+    const path = "test_uncounted.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    const storage = try BlockStorage.open(allocator, path);
+    defer storage.deinit();
+
+    // A complete, valid block written past block_count: what a write that
+    // was cut before its superblock leaves behind.
+    const orphan_id = storage.superblock.block_count;
+    var orphan = Block.init(.document, orphan_id, 1);
+    try orphan.setPayload("never committed");
+    try storage.writeBlock(orphan_id, &orphan);
+
+    // Before the fix this returned the orphan.
+    try std.testing.expectError(error.InvalidBlock, storage.readBlock(orphan_id));
+
+    // A reserved id is a hole until something is written there.
+    const reserved = storage.reserveBlockId();
+    try std.testing.expectEqual(orphan_id, reserved);
+    try std.testing.expectError(error.UnwrittenBlock, storage.readBlock(reserved));
+
+    // The next allocation overwrites the orphan.
+    const id = try storage.allocateBlock(.document);
+    const fresh = try storage.readBlock(id);
+    try std.testing.expectEqual(@as(usize, 0), fresh.getPayload().len);
 }
