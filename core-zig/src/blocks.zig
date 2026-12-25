@@ -353,6 +353,31 @@ pub const BlockStorage = struct {
     superblock: Superblock,
     path: []const u8,
     is_open: bool,
+    /// Test hook: cut the process off part-way through a sequence of writes.
+    /// Null in normal use. See `step`.
+    fault: ?Fault = null,
+
+    pub const Fault = struct {
+        /// Disk steps (block writes, file extensions, syncs) still allowed.
+        steps_left: usize,
+        /// When the cut lands on a block write, write its first half.
+        torn: bool = false,
+        /// Set once the cut has happened; every later step fails too.
+        fired: bool = false,
+    };
+
+    /// Count one disk step against the fault hook. Returns true when this
+    /// step is the one that is cut.
+    fn step(self: *BlockStorage) bool {
+        if (self.fault) |*f| {
+            if (f.steps_left == 0) {
+                f.fired = true;
+                return true;
+            }
+            f.steps_left -= 1;
+        }
+        return false;
+    }
 
     /// Open or create block storage
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !*BlockStorage {
@@ -455,8 +480,43 @@ pub const BlockStorage = struct {
         try self.file.seekTo(offset);
 
         var bytes = block.toBytes();
+        if (self.step()) {
+            if (self.fault.?.torn) {
+                try self.file.writeAll(bytes[0 .. BLOCK_SIZE / 2]);
+            }
+            return error.InjectedFault;
+        }
         try self.file.writeAll(&bytes);
+        try self.sync();
+    }
+
+    /// Flush file contents to disk.
+    pub fn sync(self: *BlockStorage) !void {
+        if (self.step()) return error.InjectedFault;
         try self.file.sync();
+    }
+
+    /// Make `next` the superblock, on disk first and in memory only once
+    /// that write has succeeded.
+    ///
+    /// This single write is the point at which new blocks start to exist:
+    /// a block past the on-disk `block_count` is ignored on reopen and
+    /// overwritten by the next allocation. So new blocks are written before
+    /// it, never after, and a cut anywhere leaves the old state or the new.
+    fn commitSuperblock(self: *BlockStorage, next: Superblock) !void {
+        // The file must hold every block the superblock is about to count.
+        // Reserved ids that were never written (see `reserveBlockId`) become
+        // zero-filled holes inside the file, not a count past its end.
+        const need = next.block_count * BLOCK_SIZE;
+        if (try self.file.getEndPos() < need) {
+            if (self.step()) return error.InjectedFault;
+            try self.file.setEndPos(need);
+            try self.sync();
+        }
+
+        const sb_block = try next.toBlock();
+        try self.writeBlock(0, &sb_block);
+        self.superblock = next;
     }
 
     /// Allocate a new block (writes to disk immediately)
@@ -464,15 +524,14 @@ pub const BlockStorage = struct {
         // TODO: Use free list for production
         // For now, just append to end
         const new_id = self.superblock.block_count;
-        self.superblock.block_count += 1;
 
-        // Update superblock on disk
-        const sb_block = try self.superblock.toBlock();
-        try self.writeBlock(0, &sb_block);
-
-        // Initialize new block
+        // Block first, superblock second: see `commitSuperblock`.
         var block = Block.init(block_type, new_id, self.superblock.journal_head + 1);
         try self.writeBlock(new_id, &block);
+
+        var next = self.superblock;
+        next.block_count = new_id + 1;
+        try self.commitSuperblock(next);
 
         return new_id;
     }
@@ -486,31 +545,28 @@ pub const BlockStorage = struct {
 
     /// Flush superblock to disk (after batch operations)
     pub fn flushSuperblock(self: *BlockStorage) !void {
-        const sb_block = try self.superblock.toBlock();
-        try self.writeBlock(0, &sb_block);
+        try self.commitSuperblock(self.superblock);
     }
 
     /// Append to journal
     pub fn appendJournal(self: *BlockStorage, entry_data: []const u8) !u64 {
-        const journal_id = try self.allocateBlock(.journal_segment);
-        var block = try self.readBlock(journal_id);
+        const journal_id = self.superblock.block_count;
+
+        // The entry is written complete, in one block write, before the
+        // superblock counts it or links it: see `commitSuperblock`.
+        var block = Block.init(.journal_segment, journal_id, self.superblock.journal_head + 1);
         try block.setPayload(entry_data);
-
-        // Link to previous journal entry
         block.header.prev_block_id = self.superblock.journal_tail;
-        block.header.sequence = self.superblock.journal_head + 1;
-
         try self.writeBlock(journal_id, &block);
 
-        // Update superblock journal pointers
-        if (self.superblock.journal_head == 0) {
-            self.superblock.journal_head = journal_id;
+        var next = self.superblock;
+        next.block_count = journal_id + 1;
+        if (next.journal_head == 0) {
+            next.journal_head = journal_id;
         }
-        self.superblock.journal_tail = journal_id;
-        self.superblock.journal_head += 1;
-
-        const sb_block = try self.superblock.toBlock();
-        try self.writeBlock(0, &sb_block);
+        next.journal_tail = journal_id;
+        next.journal_head += 1;
+        try self.commitSuperblock(next);
 
         return journal_id;
     }
@@ -529,9 +585,9 @@ pub const BlockStorage = struct {
         try self.writeBlock(block_id, &block);
 
         // Update free list
-        self.superblock.free_list_head = block_id;
-        const sb_block = try self.superblock.toBlock();
-        try self.writeBlock(0, &sb_block);
+        var next = self.superblock;
+        next.free_list_head = block_id;
+        try self.commitSuperblock(next);
     }
 };
 
@@ -678,4 +734,183 @@ test "readBlock rejects a block stored at the wrong offset" {
     // The correctly placed block is still readable.
     const again = try storage.readBlock(a);
     try std.testing.expectEqualSlices(u8, "document A", again.getPayload());
+}
+
+// ------------------------------------------------------------
+// Crash tests: cut the write sequence at every step and reopen
+// ------------------------------------------------------------
+//
+// A "step" is one block write, one file extension or one fsync (see
+// `BlockStorage.step`). The cut models a process that stops there: what was
+// written before the cut is in the file, the cut step and everything after
+// it is not. An operation that is cut returns an error to its caller, so it
+// may be either absent or present afterwards (a cut on the final fsync
+// leaves it present) but never half there.
+
+/// What must hold for any file a stopped process leaves behind: it opens,
+/// the file holds every block the superblock counts, every counted block
+/// reads back clean (ids in `holes` read as unwritten instead), and the
+/// journal chain from `journal_tail` is well formed down to "entry 1".
+/// Returns the chain's payloads joined newest-first, e.g. "3,1".
+fn checkConsistent(path: []const u8, holes: []const u64, out: *[16]u8) ![]const u8 {
+    const allocator = std.testing.allocator;
+    const storage = try BlockStorage.open(allocator, path);
+    defer storage.deinit();
+
+    const end = try storage.file.getEndPos();
+    try std.testing.expect(end >= storage.superblock.block_count * BLOCK_SIZE);
+
+    var id: u64 = 1;
+    while (id < storage.superblock.block_count) : (id += 1) {
+        if (std.mem.indexOfScalar(u64, holes, id) != null) {
+            try std.testing.expectError(error.UnwrittenBlock, storage.readBlock(id));
+        } else {
+            _ = try storage.readBlock(id);
+        }
+    }
+
+    var len: usize = 0;
+    var entries: u64 = 0;
+    var at = storage.superblock.journal_tail;
+    while (at != 0) {
+        const entry = try storage.readBlock(at);
+        try std.testing.expectEqual(@intFromEnum(BlockType.journal_segment), entry.header.block_type);
+        const payload = entry.getPayload();
+        try std.testing.expect(std.mem.startsWith(u8, payload, "entry "));
+        try std.testing.expectEqual(@as(usize, 7), payload.len);
+        if (len != 0) {
+            out[len] = ',';
+            len += 1;
+        }
+        out[len] = payload[6];
+        len += 1;
+        entries += 1;
+        // Links only ever point backwards.
+        try std.testing.expect(entry.header.prev_block_id < at);
+        at = entry.header.prev_block_id;
+    }
+
+    // journal_head is the first entry's id plus the number of entries.
+    if (entries != 0) {
+        try std.testing.expect(storage.superblock.journal_head > entries);
+    } else {
+        try std.testing.expectEqual(@as(u64, 0), storage.superblock.journal_head);
+    }
+
+    return out[0..len];
+}
+
+fn crashDuringAppend(path: []const u8, torn: bool, reserve_first: bool) !void {
+    const allocator = std.testing.allocator;
+    var buf: [16]u8 = undefined;
+
+    var cut: usize = 0;
+    var absent_seen = false;
+    while (true) : (cut += 1) {
+        std.fs.cwd().deleteFile(path) catch {};
+
+        var fired = false;
+        var hole: [1]u64 = .{0};
+        {
+            const storage = try BlockStorage.open(allocator, path);
+            defer storage.deinit();
+
+            _ = try storage.appendJournal("entry 1");
+            if (reserve_first) hole[0] = storage.reserveBlockId();
+
+            storage.fault = .{ .steps_left = cut, .torn = torn };
+            if (storage.appendJournal("entry 2")) |_| {
+                try std.testing.expect(!storage.fault.?.fired);
+            } else |err| {
+                try std.testing.expectEqual(error.InjectedFault, err);
+                fired = true;
+            }
+        }
+        const holes: []const u64 = if (reserve_first) &hole else &.{};
+
+        // An append that returned is there. One that was cut is wholly there
+        // or wholly absent.
+        const after = try checkConsistent(path, holes, &buf);
+        const present = std.mem.eql(u8, after, "2,1");
+        if (!present) try std.testing.expectEqualSlices(u8, "1", after);
+        if (!fired) try std.testing.expect(present);
+        if (!present) absent_seen = true;
+
+        // The file a crash leaves behind must take further appends.
+        {
+            const storage = try BlockStorage.open(allocator, path);
+            defer storage.deinit();
+            _ = try storage.appendJournal("entry 3");
+        }
+        // After a cut before the superblock write the reserved id is not
+        // counted, and the next append reuses it: no hole is left.
+        const still_holes: []const u64 = if (present) holes else &.{};
+        const later = try checkConsistent(path, still_holes, &buf);
+        try std.testing.expectEqualSlices(u8, if (present) "3,2,1" else "3,1", later);
+
+        if (!fired) break;
+    }
+
+    // The loop must have cut at least one step that lost the append, or it
+    // tested nothing.
+    try std.testing.expect(absent_seen);
+}
+
+test "journal append cut at every step leaves a consistent file" {
+    const path = "test_crash_append.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    try crashDuringAppend(path, false, false);
+}
+
+test "journal append torn at every step leaves a consistent file" {
+    const path = "test_crash_append_torn.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    try crashDuringAppend(path, true, false);
+}
+
+test "journal append after a reserved id, cut at every step, leaves a consistent file" {
+    const path = "test_crash_append_reserved.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    try crashDuringAppend(path, false, true);
+}
+
+test "block allocation cut at every step leaves a consistent file" {
+    const allocator = std.testing.allocator;
+    const path = "test_crash_alloc.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+    var buf: [16]u8 = undefined;
+
+    var cut: usize = 0;
+    var absent_seen = false;
+    while (true) : (cut += 1) {
+        std.fs.cwd().deleteFile(path) catch {};
+
+        var fired = false;
+        {
+            const storage = try BlockStorage.open(allocator, path);
+            defer storage.deinit();
+
+            storage.fault = .{ .steps_left = cut };
+            if (storage.allocateBlock(.document)) |_| {} else |err| {
+                try std.testing.expectEqual(error.InjectedFault, err);
+                fired = true;
+            }
+        }
+
+        _ = try checkConsistent(path, &.{}, &buf);
+
+        {
+            const storage = try BlockStorage.open(allocator, path);
+            defer storage.deinit();
+            const count = storage.superblock.block_count;
+            try std.testing.expect(count == 1 or count == 2);
+            if (!fired) try std.testing.expectEqual(@as(u64, 2), count);
+            if (count == 1) absent_seen = true;
+            try std.testing.expectEqual(count, try storage.allocateBlock(.document));
+        }
+        _ = try checkConsistent(path, &.{}, &buf);
+
+        if (!fired) break;
+    }
+    try std.testing.expect(absent_seen);
 }
