@@ -384,6 +384,7 @@ pub const BlockStorage = struct {
 
         // Read existing superblock
         var sb_bytes: [BLOCK_SIZE]u8 = undefined;
+        errdefer file.close();
         const n = try file.read(&sb_bytes);
         if (n < BLOCK_SIZE) {
             return error.InvalidDatabase;
@@ -426,6 +427,13 @@ pub const BlockStorage = struct {
         const n = try self.file.read(&bytes);
         if (n < BLOCK_SIZE) {
             return error.InvalidBlock;
+        }
+
+        // A reserved id that was never written reads back as zeros when a
+        // later block has extended the file. Name it, so callers can tell a
+        // hole from a damaged block (which fails with InvalidMagic).
+        if (std.mem.allEqual(u8, &bytes, 0)) {
+            return error.UnwrittenBlock;
         }
 
         const block = try Block.fromBytes(&bytes);

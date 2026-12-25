@@ -614,7 +614,20 @@ pub export fn lith_read_blocks(
     var first = true;
     var block_id: u64 = 1;
     while (block_id < state.storage.superblock.block_count) : (block_id += 1) {
-        const block = state.storage.readBlock(block_id) catch continue;
+        const block = state.storage.readBlock(block_id) catch |err| switch (err) {
+            // A reserved id that was never written (aborted or uncommitted
+            // transaction) is a hole, not data: all zeros, or past end of file.
+            error.UnwrittenBlock, error.InvalidBlock => continue,
+            // Anything else is a written block that cannot be read. Skipping
+            // it would hand back a result that looks complete and is not.
+            else => {
+                var msg_buf: [96]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "Scan incomplete: block {d} unreadable ({s})", .{ block_id, @errorName(err) }) catch "Scan incomplete: unreadable block";
+                out_data.* = LgBlob.empty();
+                out_err.* = createErrorBlob(.err_internal, msg);
+                return .err_internal;
+            },
+        };
 
         // Filter by type and skip deleted blocks
         if (block.header.block_type != block_type) continue;
@@ -711,6 +724,8 @@ pub export fn lith_render_block(
         const msg = switch (err) {
             error.InvalidBlock => "Block not found or invalid",
             error.ChecksumMismatch => "Block checksum mismatch",
+            error.MisdirectedBlock => "Block stored at the wrong offset",
+            error.UnwrittenBlock => "Block was never written",
             else => "Failed to read block",
         };
         out_err.* = createErrorBlob(.err_internal, msg);
@@ -1144,4 +1159,46 @@ test "registered verifier controls the verdict and failures propagate" {
     try std.testing.expectEqual(LgStatus.err_invalid_argument, lith_proof_verify(bad.ptr, bad.len, &valid, &err));
     try std.testing.expect(!valid);
     try std.testing.expect(err.len > 0);
+}
+
+test "lith_read_blocks reports a damaged block instead of skipping it" {
+    const path = "test_scan_damaged.lgh";
+    defer std.fs.cwd().deleteFile(path) catch {};
+
+    var db: ?*LgDb = null;
+    var err_blob: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_db_open(path.ptr, path.len, null, 0, &db, &err_blob));
+    defer _ = lith_db_close(db);
+
+    const storage = db_registry.get(db.?).?.storage;
+    const doc_type = @intFromEnum(blocks.BlockType.document);
+
+    const a = try storage.allocateBlock(.document);
+    var block_a = try storage.readBlock(a);
+    try block_a.setPayload("document A");
+    try storage.writeBlock(a, &block_a);
+
+    // A reserved id that is never written leaves a hole; that is not damage.
+    _ = storage.reserveBlockId();
+
+    const b = try storage.allocateBlock(.document);
+    var block_b = try storage.readBlock(b);
+    try block_b.setPayload("document B");
+    try storage.writeBlock(b, &block_b);
+
+    var data: LgBlob = LgBlob.empty();
+    var err: LgBlob = LgBlob.empty();
+    try std.testing.expectEqual(LgStatus.ok, lith_read_blocks(db, doc_type, &data, &err));
+    lith_blob_free(&data);
+    lith_blob_free(&err);
+
+    // Flip one payload byte of block A on disk: its checksum no longer matches.
+    try storage.file.seekTo(a * blocks.BLOCK_SIZE + blocks.HEADER_SIZE);
+    try storage.file.writeAll("X");
+
+    // Before the fix this returned .ok with only document B in the array.
+    var data2: LgBlob = LgBlob.empty();
+    var err2: LgBlob = LgBlob.empty();
+    defer lith_blob_free(&err2);
+    try std.testing.expectEqual(LgStatus.err_internal, lith_read_blocks(db, doc_type, &data2, &err2));
 }
