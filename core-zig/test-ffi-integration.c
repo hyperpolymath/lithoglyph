@@ -258,6 +258,10 @@ static int test_delete_block(void) {
     LithTxn* txn = NULL;
     LgBlob err = {0};
 
+    /* Start from an empty file: the delete below names block 1, which is the
+     * first insert only in a new database. A file left by an earlier run
+     * already has block 1 deleted, and deleting it again is now refused. */
+    remove("test-delete.lgh");
     if (open_test_db("test-delete.lgh", &db, &err)) return 1;
 
     /* Insert a block */
@@ -571,6 +575,68 @@ static int test_apply_readonly_rejected(void) {
 }
 
 /* ============================================================
+ * Test: read_blocks reports a damaged block to the C caller
+ *
+ * lith_read_blocks used to skip a block it could not read and return
+ * LITH_OK with a shorter array. It now returns an error status, an error
+ * blob and no data. This is the contract every FFI consumer (Factor,
+ * Idris, the ffi/zig wrapper) sees.
+ * ============================================================ */
+static int test_read_blocks_damaged_block(void) {
+    const char* path = "test-scan-damaged.lgh";
+    LithDb* db = NULL;
+    LithTxn* txn = NULL;
+    LgBlob err = {0};
+
+    remove(path);
+    if (open_test_db(path, &db, &err)) return 1;
+
+    LithStatus s = lith_txn_begin(db, LG_TXN_READ_WRITE, &txn, &err);
+    if (s != LITH_OK) { lith_db_close(db); return 1; }
+    const char* doc = "{\"name\":\"Carol\"}";
+    LgResult r = lith_apply(txn, (const uint8_t*)doc, strlen(doc));
+    free_blob(&r.data);
+    free_blob(&r.error_blob);
+    s = lith_txn_commit(txn, &err);
+    free_blob(&err);
+    lith_db_close(db);
+    if (s != LITH_OK) { remove(path); return 1; }
+
+    /* Flip the first payload byte of every block after the superblock.
+     * Blocks are 4096 bytes with a 64-byte header. */
+    FILE* f = fopen(path, "r+b");
+    if (!f) { remove(path); return 1; }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    for (long off = 4096 + 64; off < size; off += 4096) {
+        unsigned char b = 0;
+        fseek(f, off, SEEK_SET);
+        if (fread(&b, 1, 1, f) != 1) { fclose(f); remove(path); return 1; }
+        b ^= 0xFF;
+        fseek(f, off, SEEK_SET);
+        fwrite(&b, 1, 1, f);
+    }
+    fclose(f);
+
+    db = NULL;
+    if (open_test_db(path, &db, &err)) { remove(path); return 1; }
+
+    LgBlob data = {0};
+    LgBlob read_err = {0};
+    s = lith_read_blocks(db, LG_BLOCK_TYPE_DOCUMENT, &data, &read_err);
+    printf("  read_blocks status on damaged file: %d (expected non-zero)\n", s);
+    print_blob("error", &read_err);
+
+    int ok = (s != LITH_OK && read_err.ptr != NULL && read_err.len > 0 && data.ptr == NULL);
+    free_blob(&data);
+    free_blob(&read_err);
+    lith_db_close(db);
+    remove(path);
+
+    return ok ? 0 : 1;
+}
+
+/* ============================================================
  * Main
  * ============================================================ */
 int main(void) {
@@ -588,6 +654,7 @@ int main(void) {
     RUN_TEST(test_update_block);
     RUN_TEST(test_delete_block);
     RUN_TEST(test_read_blocks_by_type);
+    RUN_TEST(test_read_blocks_damaged_block);
     RUN_TEST(test_render_block);
     RUN_TEST(test_render_journal);
     RUN_TEST(test_introspection);
