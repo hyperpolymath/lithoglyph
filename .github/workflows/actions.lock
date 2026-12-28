@@ -46,12 +46,12 @@ workflows:
     '.github/workflows/quality.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'editorconfig-checker/action-editorconfig-checker@51f63319f592f97930c73d9c46184d20bd206393'
-        - 'trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821'
+        - 'trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47'
     '.github/workflows/release.yml':
         - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5'
+        - 'softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5'
     '.github/workflows/rhodibot.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/runtime-policy.yml':
@@ -70,7 +70,7 @@ workflows:
     '.github/workflows/sonarqube.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'sonarsource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079'
-        - 'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+        - 'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c'
     '.github/workflows/static-analysis-gate.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -79,7 +79,7 @@ workflows:
     '.github/workflows/test-suite.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'goto-bus-stop/setup-zig@abea47f85e598557f500fa1fd2ab7464fcb39406'
-        - 'leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee'
+        - 'leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c'
     '.github/workflows/wellknown-enforcement.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/workflow-linter.yml':
@@ -192,9 +192,9 @@ dependencies:
         commit: 'sha1-9f3ac506801e8cf9661c4418b85eac599d33e426'
         owner_id: 75048950
         repo_id: 623796603
-    'leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee':
-        ref: 'v1.7.1'
-        commit: 'sha1-ba3fdfe5c4476c925da13bf11a005ddb47e47aee'
+    'leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c':
+        ref: 'v1.8.0'
+        commit: 'sha1-841eaf6e2f0625d0822542fb7d8c2ebde453927c'
         owner_id: 7233018
         repo_id: 795738301
         uses:
@@ -233,9 +233,9 @@ dependencies:
         commit: 'sha1-0c5077e51419868618aeaa5fe8019c62421857d6'
         owner_id: 108928776
         repo_id: 512644635
-    'softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5':
-        ref: 'v3.0.6'
-        commit: 'sha1-76df9a0d4636bcedaa4271df5a97749b18adabf5'
+    'softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5':
+        ref: 'v3.1.1'
+        commit: 'sha1-4b16ca36ffa01f3b44351ceb81325d21f48602d5'
         owner_id: 2242
         repo_id: 204253808
     'sonarsource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079':
@@ -243,14 +243,14 @@ dependencies:
         commit: 'sha1-df8fcbf68e4d0aa897a60b23717c13dec6bfe079'
         owner_id: 545988
         repo_id: 366408409
-    'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab':
-        ref: 'v2.24.0'
-        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
+    'step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c':
+        ref: 'v2.24.1'
+        commit: 'sha1-2729a7c62761011636927c1fdd6ae297c79cf96c'
         owner_id: 88700172
         repo_id: 422287306
-    'trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821':
-        ref: 'v3.100.2'
-        commit: 'sha1-1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821'
+    'trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47':
+        ref: 'v3.101.0'
+        commit: 'sha1-3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47'
         owner_id: 79229934
         repo_id: 77726177
     'webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555':
