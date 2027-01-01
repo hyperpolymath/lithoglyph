@@ -1566,50 +1566,46 @@ test "a failed commit cannot be committed again" {
     try std.testing.expectEqual(LgStatus.ok, lith_txn_abort(txn));
 }
 
-/// Test allocator that refuses any single request larger than `max` bytes
-/// and passes the rest on. Models memory that is short rather than gone: a
-/// large growth fails while a later, smaller request succeeds.
-const CappedAllocator = struct {
-    child: std.mem.Allocator,
-    max: usize,
-    refused: bool = false,
+// A scan can fail for unrelated reasons. Sample this counter around each
+// scan to establish that its capped allocator actually denied a request.
+threadlocal var capped_request_refusals: usize = 0;
 
-    fn allocator(self: *CappedAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
-        if (len > self.max) {
-            self.refused = true;
-            return null;
+/// Model memory that is short rather than gone. Each callback enforces a
+/// compile-time cap while the backing allocator handles smaller requests.
+fn allocatorWithCap(comptime cap: usize) std.mem.Allocator {
+    const backing = std.testing.allocator;
+    const capped = struct {
+        fn rejects(len: usize) bool {
+            if (len <= cap) return false;
+            capped_request_refusals += 1;
+            return true;
         }
-        return self.child.rawAlloc(len, alignment, ret_addr);
-    }
 
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
-        if (new_len > self.max) {
-            self.refused = true;
-            return false;
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            if (rejects(len)) return null;
+            return backing.rawAlloc(len, alignment, ret_addr);
         }
-        return self.child.rawResize(memory, alignment, new_len, ret_addr);
-    }
 
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
-        if (new_len > self.max) {
-            self.refused = true;
-            return null;
+        fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            if (rejects(new_len)) return false;
+            return backing.rawResize(memory, alignment, new_len, ret_addr);
         }
-        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
-    }
 
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment, ret_addr);
-    }
-};
+        fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            if (rejects(new_len)) return null;
+            return backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+    };
+    return .{
+        .ptr = backing.ptr,
+        .vtable = &.{
+            .alloc = capped.alloc,
+            .resize = capped.resize,
+            .remap = capped.remap,
+            .free = backing.vtable.free,
+        },
+    };
+}
 
 test "the scan returns the whole array or out-of-memory, never part of one" {
     const path = "test_scan_oom.lgh";
@@ -1666,12 +1662,32 @@ test "the scan returns the whole array or out-of-memory, never part of one" {
     // One block of quote characters, each escaped to two bytes, at every
     // length and every cap, so that every amount of spare room occurs. It has
     // its own block type so the scan returns it alone.
+    const max_quote_len = 120;
+    const json_overhead = std.fmt.comptimePrint(
+        "[{{\"block_id\":{d},\"size\":{d},\"data\":\"\"}}]",
+        .{ std.math.maxInt(u64), max_quote_len },
+    ).len;
+    // A quote expands to two bytes. Bound the table by twice the longest
+    // possible single-record result and assert that the sweep fits below.
+    const max_cap = 2 * (json_overhead + 2 * max_quote_len);
+    const capped_allocators = comptime blk: {
+        @setEvalBranchQuota(4 * max_cap);
+        var allocators: [max_cap]std.mem.Allocator = undefined;
+        for (&allocators, 1..) |*allocator, cap| allocator.* = allocatorWithCap(cap);
+        break :blk allocators;
+    };
+    for (capped_allocators, 1..) |allocator, cap| {
+        try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, cap + 1));
+        const small = try allocator.alloc(u8, cap);
+        allocator.free(small);
+    }
+
     const quotes_id = try storage.allocateBlock(.schema);
     const quotes_type = @intFromEnum(blocks.BlockType.schema);
     var short: usize = 0;
     var len: usize = 1;
-    while (len <= 120) : (len += 1) {
-        var quotes: [120]u8 = undefined;
+    while (len <= max_quote_len) : (len += 1) {
+        var quotes: [max_quote_len]u8 = undefined;
         @memset(&quotes, '"');
         var block = try storage.readBlock(quotes_id);
         try block.setPayload(quotes[0..len]);
@@ -1680,15 +1696,16 @@ test "the scan returns the whole array or out-of-memory, never part of one" {
         const want = try scanBlocksJson(std.testing.allocator, storage, quotes_type, &failure);
         defer std.testing.allocator.free(want);
 
-        var max: usize = 1;
-        while (max <= want.len * 2) : (max += 1) {
-            var capped = CappedAllocator{ .child = std.testing.allocator, .max = max };
-            if (scanBlocksJson(capped.allocator(), storage, quotes_type, &failure)) |got| {
-                defer capped.allocator().free(got);
+        const last_cap = want.len * 2;
+        try std.testing.expect(last_cap <= capped_allocators.len);
+        for (capped_allocators[0..last_cap]) |allocator| {
+            const refusals_before_scan = capped_request_refusals;
+            if (scanBlocksJson(allocator, storage, quotes_type, &failure)) |got| {
+                defer allocator.free(got);
                 try std.testing.expectEqualSlices(u8, want, got);
             } else |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
-                try std.testing.expect(capped.refused);
+                try std.testing.expect(capped_request_refusals > refusals_before_scan);
                 short += 1;
             }
         }
