@@ -1566,23 +1566,33 @@ test "a failed commit cannot be committed again" {
     try std.testing.expectEqual(LgStatus.ok, lith_txn_abort(txn));
 }
 
+// A scan can fail for unrelated reasons. Sample this counter around each
+// scan to establish that its capped allocator actually denied a request.
+threadlocal var capped_request_refusals: usize = 0;
+
 /// Model memory that is short rather than gone. Each callback enforces a
 /// compile-time cap while the backing allocator handles smaller requests.
 fn allocatorWithCap(comptime cap: usize) std.mem.Allocator {
     const backing = std.testing.allocator;
     const capped = struct {
+        fn rejects(len: usize) bool {
+            if (len <= cap) return false;
+            capped_request_refusals += 1;
+            return true;
+        }
+
         fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-            if (len > cap) return null;
+            if (rejects(len)) return null;
             return backing.rawAlloc(len, alignment, ret_addr);
         }
 
         fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-            if (new_len > cap) return false;
+            if (rejects(new_len)) return false;
             return backing.rawResize(memory, alignment, new_len, ret_addr);
         }
 
         fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            if (new_len > cap) return null;
+            if (rejects(new_len)) return null;
             return backing.rawRemap(memory, alignment, new_len, ret_addr);
         }
     };
@@ -1689,11 +1699,13 @@ test "the scan returns the whole array or out-of-memory, never part of one" {
         const last_cap = want.len * 2;
         try std.testing.expect(last_cap <= capped_allocators.len);
         for (capped_allocators[0..last_cap]) |allocator| {
+            const refusals_before_scan = capped_request_refusals;
             if (scanBlocksJson(allocator, storage, quotes_type, &failure)) |got| {
                 defer allocator.free(got);
                 try std.testing.expectEqualSlices(u8, want, got);
             } else |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(capped_request_refusals > refusals_before_scan);
                 short += 1;
             }
         }
