@@ -7,8 +7,9 @@
 # field had nothing to reference and shipped the literal token instead — which
 # also made this file unparseable. Report via the Policy: URL below.
 
-Contact: mailto:j.d.a.jewell@open.ac.uk
-Expires: 2026-12-31T23:59:59.000Z
+Contact: mailto:security@lithoglyph.org
+Contact: https://github.com/hyperpolymath/lithoglyph/security/advisories/new
+Expires: 2027-06-29T08:39:08Z
 Preferred-Languages: en
-Canonical: https://github.com/hyperpolymath/lithoglyph/.well-known/security.txt
-Policy: https://github.com/hyperpolymath/lithoglyph/blob/main/SECURITY.md
+Canonical: https://raw.githubusercontent.com/hyperpolymath/lithoglyph/main/www/.well-known/security.txt
+Policy: https://github.com/hyperpolymath/lithoglyph/blob/main/SECURITY.adoc
